@@ -12,7 +12,6 @@ from collections import Counter
 from datetime import datetime
 
 from backupgen.persona import Persona
-from backupgen.persona.voicemail import UNKNOWN_CALLER
 
 
 def _device_date(persona: Persona, real: datetime) -> str:
@@ -112,8 +111,6 @@ def render(persona: Persona) -> str:
 
 
 def _who(persona: Persona, who: str) -> str:
-    if who == UNKNOWN_CALLER:
-        return "no number"
     return who if who.startswith("+") else persona.contacts[who].display_name
 
 
@@ -133,8 +130,7 @@ def _calls(persona: Persona, w) -> None:
         w("## Voicemails\n")
         w("| When | From | Length | Message |\n|---|---|---|---|")
         for v in persona.voicemails:
-            kept = "".join(f" ({flag})" for flag in sorted(v.flags))
-            w(f"| {v.real_time:%Y-%m-%d %H:%M} | {_who(persona, v.who)} | {_minutes(v.duration)}{kept} | {v.transcript} |")
+            w(f"| {v.real_time:%Y-%m-%d %H:%M} | {_who(persona, v.who)} | {_minutes(v.duration)} | {v.transcript} |")
         w("")
 
 
@@ -146,11 +142,8 @@ def _notes(persona: Persona, w) -> None:
         title, _, body = note.text.partition("\n")
         pinned = ", pinned" if note.pinned else ""
         deleted = f" Deleted {note.deleted:%Y-%m-%d %H:%M}." if note.deleted else ""
-        where = "Old notes.sqlite (On My iPhone)" if note.store == "legacy" else note.folder
-        shape = f", text can't be read (ZDATA {note.unreadable})" if note.unreadable else ""
-        shape += ", empty snippet" if note.empty_snippet else ""
         w(f"### {title}\n")
-        w(f"*{where}{pinned}{shape}. Created {note.created:%Y-%m-%d %H:%M}, modified {note.modified:%Y-%m-%d %H:%M}.{deleted} "
+        w(f"*{note.folder}{pinned}. Created {note.created:%Y-%m-%d %H:%M}, modified {note.modified:%Y-%m-%d %H:%M}.{deleted} "
           f"File: `notes/{note.id}.txt`*\n")
         w("\n".join(f"> {line}" if line else ">" for line in body.strip("\n").split("\n")) + "\n")
 

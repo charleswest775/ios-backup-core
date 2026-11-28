@@ -178,10 +178,7 @@ def test_steps_declare_every_data_type_once():
 
     kinds = [step.kind for step in gen.STEPS]
     assert len(kinds) == len(set(kinds)) and set(kinds).isdisjoint(gen.PLANNED)
-    # A step that's part of another data type (legacy_notes: notes.sqlite's notes are Notes) has no entry of its own
-    parts = {step.kind: step.part_of for step in gen.STEPS if step.part_of}
-    assert parts == {"legacy_notes": "notes"} and set(parts.values()) <= set(kinds) - set(parts)
-    assert set(gen.DATA_TYPES) == (set(kinds) - set(parts)) | set(gen.PLANNED)
+    assert set(gen.DATA_TYPES) == set(kinds) | set(gen.PLANNED)
     assert gen.ENCRYPTED_ONLY == {"calls", "browser_history", "health"}
     assert kinds[0] == "contacts"  # later steps use its cards
 
@@ -229,23 +226,17 @@ def test_calls_and_voicemails_read_back(tmp_path, snapshot):
     contacts = ContactResolver().load_contacts(accessor)
     calls = CallExtractor().list_calls(accessor, contacts, 0, 1000)["calls"]
     # Voicemails also show as missed calls; each one here has its missed call, so none are added.
-    # A caller with no number has none on the call either (the answer key's None, the reader's "").
     assert sorted((c["address"], c["date"], c["duration"], c["direction"]) for c in calls) == sorted(
-        (c["address"] or "", c["date"], c["duration"], "outgoing" if c["outgoing"] else "incoming")
-        for c in expected["calls"]
+        (c["address"], c["date"], c["duration"], "outgoing" if c["outgoing"] else "incoming") for c in expected["calls"]
     )
-    # The list leaves out the Deleted list unless asked for it; the answer key holds every list.
     voicemails = VoicemailExtractor().list_voicemails(accessor, contacts)["voicemails"]
     assert sorted((v["phone_number"], v["date_received"], v["duration"], v["transcript"]) for v in voicemails) == sorted(
-        (v["sender"] or "", v["date"], v["duration"], v["transcript"]) for v in expected["voicemails"]
-        if not v["is_deleted"]
+        (v["sender"], v["date"], v["duration"], v["transcript"]) for v in expected["voicemails"]
     )
+    assert all(v["transcript"] for v in voicemails)
     for v in expected["voicemails"]:
-        path = VoicemailExtractor().get_audio_path(accessor, v["id"])
-        assert (path is not None) == v["audio_available"], v["id"]
-        if path:
-            audio = Path(path).read_bytes()
-            assert audio.startswith(b"#!AMR\n") and len(audio) == 6 + 32 * 50 * v["duration"]
+        audio = Path(VoicemailExtractor().get_audio_path(accessor, v["rowid"])).read_bytes()
+        assert audio.startswith(b"#!AMR\n") and len(audio) == 6 + 32 * 50 * v["duration"]
 
 
 @pytest.mark.parametrize("snapshot", ["ios15", "ios17", "ios26"])
@@ -398,7 +389,7 @@ def test_unencrypted_backups_leave_out_call_history(tmp_path):
     expected = json.loads((tmp_path / EXPECTED).read_text(encoding="utf-8"))
     assert expected["calls"] == [] and expected["absent"]["calls"] == "encrypted_only"
     assert expected["browser_history"] == [] and expected["absent"]["browser_history"] == "encrypted_only"
-    assert len(expected["voicemails"]) == 15 and len(expected["removed_voicemails"]) == 5
+    assert len(expected["voicemails"]) == 3
     manifest = sqlite3.connect(backup_dir / "Manifest.db")
     paths = {r[0] for r in manifest.execute("SELECT relativePath FROM Files")}
     assert "Library/Voicemail/voicemail.db" in paths and "NoteStore.sqlite" in paths
@@ -461,7 +452,6 @@ def _pack(tmp_path, chat_text):
     (folder / "chats").mkdir(parents=True)
     source = json.loads((SCHEMAS_DIR.parent / "personas" / "testpersona" / "persona.json").read_text(encoding="utf-8"))
     source["id"] = "p"
-    source.pop("options", None)  # the test persona's own (a Notes placeholder); these packs have none
     (folder / "persona.json").write_text(json.dumps(source), encoding="utf-8")
     (folder / "chats" / "c.txt").write_text(chat_text, encoding="utf-8")
     return folder.parent
@@ -602,7 +592,7 @@ def _with_options(tmp_path, persona_options=None, snapshot_options=None):
 
 
 def test_options_are_by_data_type_and_empty_when_left_out(tmp_path):
-    persona = load_persona("p", root=_with_options(tmp_path / "none"))  # testpersona's people, no options
+    persona = load_persona("testpersona")
     assert persona.options == {} and all(s.options == {} for s in persona.snapshots.values())
     persona = load_persona("p", root=_with_options(tmp_path, {"notes": {"any": [1, {"nested": True}]}}, {"calls": {"x": 1}}))
     assert persona.options == {"notes": {"any": [1, {"nested": True}]}}
@@ -655,16 +645,16 @@ def test_a_step_reads_its_options_with_snapshot_over_pack_over_defaults(tmp_path
             return step.run(ctx)
         return run
 
-    steps = [dataclasses.replace(s, run=spy(s), options={**s.options, "a": 1, "b": 2, "c": 3} if s.kind == "notes" else s.options)
+    steps = [dataclasses.replace(s, run=spy(s), options={"a": 1, "b": 2, "c": 3} if s.kind == "notes" else s.options)
              for s in gen.STEPS]
     monkeypatch.setattr(gen, "STEPS", tuple(steps))
-    assert gen.declared_options()["notes"] == {"placeholders": 0, "a": 1, "b": 2, "c": 3}
+    assert gen.declared_options()["notes"] == {"a": 1, "b": 2, "c": 3}
     root = _with_options(tmp_path, {"notes": {"b": 20, "c": 30}}, {"notes": {"c": 300}})
     persona = load_persona("p", root=root)
     for snapshot in ("ios15", "ios17"):
         generate("p", snapshot, tmp_path / snapshot, persona=persona)
-    assert seen[("ios15", "notes")] == {"placeholders": 0, "a": 1, "b": 20, "c": 300}
-    assert seen[("ios17", "notes")] == {"placeholders": 0, "a": 1, "b": 20, "c": 30}
+    assert seen[("ios15", "notes")] == {"a": 1, "b": 20, "c": 300}
+    assert seen[("ios17", "notes")] == {"a": 1, "b": 20, "c": 30}
     assert all(options == gen.declared_options()[kind] for (_, kind), options in seen.items() if kind != "notes")
 
 

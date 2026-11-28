@@ -1,7 +1,7 @@
 """Notes in the iPhone's Recently Deleted folder are listed with is_deleted.
 
 The folder is a row with ZFOLDERTYPE 1, and a note in it can also have
-ZMARKEDFORDELETION set: both were in an iOS 27.3 backup. Either one marks the note.
+ZMARKEDFORDELETION set. Either one marks the note.
 """
 
 import os

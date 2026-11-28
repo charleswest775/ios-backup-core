@@ -44,8 +44,7 @@ _CURRENT_USER_RECORD = "__defaultOwner__"  # CKCurrentUserDefaultName
 # A deleted note sits in the account's Recently Deleted folder for 30 days before
 # the iPhone removes it. That folder is a folder row with ZFOLDERTYPE 1 (0 is an
 # ordinary folder, 3 a smart folder), and a note in it can also have
-# ZMARKEDFORDELETION set, as both were in an iOS 27.3 backup. Either one makes
-# the note deleted.
+# ZMARKEDFORDELETION set. Either one makes the note deleted.
 _TRASH_FOLDER_TYPE = 1
 
 
@@ -174,12 +173,11 @@ class NoteExtractor:
 
         Notes can be in two files, and a backup can have both: NoteStore.sqlite
         (iOS 9 and later) and notes.sqlite (iOS 8 and earlier). iOS 9 leaves an
-        account's notes in notes.sqlite until that account is upgraded, so a
-        phone restored from backups since then can still carry, say, an old
-        "On My iPhone" account there next to its iCloud notes in NoteStore. Both
-        are listed. A note keeps its row number as its note_id; when both files
-        have notes, those from notes.sqlite get "legacy_" in front so no two
-        notes share an id.
+        account's notes in notes.sqlite until that account is upgraded, so one
+        account's notes can be in notes.sqlite while others are in NoteStore.
+        Both are listed. A note keeps its row number as its note_id; when both
+        files have notes, those from notes.sqlite get "legacy_" in front so no
+        two notes share an id.
 
         Each note has ``is_deleted``: True for one in the iPhone's Recently
         Deleted folder, which the iPhone's Notes app keeps apart from the others.

@@ -1,10 +1,9 @@
 """A backup with notes in both NoteStore.sqlite and the old notes.sqlite.
 
 iOS 9 left each account's notes in notes.sqlite until the account was upgraded,
-so a phone restored from backups for years can carry an old "On My iPhone"
-account there beside its iCloud notes in NoteStore. list_notes used to read
-notes.sqlite first and stop when that had any, so such a backup listed only
-its few old notes and none of the rest.
+so a backup can have some notes there and the rest in NoteStore. list_notes
+used to read notes.sqlite first and stop when that had any, so such a backup
+listed only the notes.sqlite ones.
 """
 
 import os
@@ -73,29 +72,29 @@ def legacy_store(path, notes):
 def test_notes_in_both_files_are_all_listed_newest_first(tmp_path):
     backup = _Backup({
         (NOTES_DOMAIN, "NoteStore.sqlite"): note_store(tmp_path / "NoteStore.sqlite", [
-            (6, "Packing list", 700 * DAY), (8, "Gift ideas", 300 * DAY), (12, "Recipes", 900 * DAY)]),
+            (33, "Packing list", 700 * DAY), (51, "Gift ideas", 300 * DAY), (58, "Recipes", 900 * DAY)]),
         ("HomeDomain", "Library/Notes/notes.sqlite"): legacy_store(tmp_path / "notes.sqlite", [
-            (6, "Old phone numbers", 400 * DAY), (9, "Bike sizes", 100 * DAY)]),
+            (33, "Old phone numbers", 400 * DAY), (64, "Bike sizes", 100 * DAY)]),
     })
     notes = NoteExtractor().list_notes(backup)["notes"]
     assert [n["title"] for n in notes] == ["Recipes", "Packing list", "Old phone numbers", "Gift ideas", "Bike sizes"]
-    assert [n["note_id"] for n in notes] == [12, 6, "legacy_6", 8, "legacy_9"]
+    assert [n["note_id"] for n in notes] == [58, 33, "legacy_33", 51, "legacy_64"]
     assert {n["title"]: n["body"] for n in notes}["Old phone numbers"] == "Old phone numbers body"
 
 
 def test_only_notes_sqlite_keeps_its_ids(tmp_path):
     backup = _Backup({("HomeDomain", "Library/Notes/notes.sqlite"): legacy_store(
-        tmp_path / "notes.sqlite", [(3, "Groceries", 2 * DAY), (4, "Passwords hint", 5 * DAY)])})
+        tmp_path / "notes.sqlite", [(44, "Groceries", 2 * DAY), (29, "Passwords hint", 5 * DAY)])})
     notes = NoteExtractor().list_notes(backup)["notes"]
-    assert [(n["note_id"], n["title"]) for n in notes] == [(4, "Passwords hint"), (3, "Groceries")]
+    assert [(n["note_id"], n["title"]) for n in notes] == [(29, "Passwords hint"), (44, "Groceries")]
 
 
 def test_an_empty_notes_sqlite_beside_notestore(tmp_path):
     backup = _Backup({
-        (NOTES_DOMAIN, "NoteStore.sqlite"): note_store(tmp_path / "NoteStore.sqlite", [(5, "Recipes", DAY)]),
+        (NOTES_DOMAIN, "NoteStore.sqlite"): note_store(tmp_path / "NoteStore.sqlite", [(62, "Recipes", DAY)]),
         ("HomeDomain", "Library/Notes/notes.sqlite"): legacy_store(tmp_path / "notes.sqlite", []),
     })
-    assert [(n["note_id"], n["title"]) for n in NoteExtractor().list_notes(backup)["notes"]] == [(5, "Recipes")]
+    assert [(n["note_id"], n["title"]) for n in NoteExtractor().list_notes(backup)["notes"]] == [(62, "Recipes")]
 
 
 def test_notestore_found_where_ios_keeps_it_when_the_file_list_cant_be_searched(tmp_path):
@@ -104,8 +103,8 @@ def test_notestore_found_where_ios_keeps_it_when_the_file_list_cant_be_searched(
             return []
 
     backup = Unlisted({
-        (NOTES_DOMAIN, "NoteStore.sqlite"): note_store(tmp_path / "NoteStore.sqlite", [(5, "Recipes", DAY)]),
-        ("HomeDomain", "Library/Notes/notes.sqlite"): legacy_store(tmp_path / "notes.sqlite", [(5, "Old", 2 * DAY)]),
+        (NOTES_DOMAIN, "NoteStore.sqlite"): note_store(tmp_path / "NoteStore.sqlite", [(81, "Recipes", DAY)]),
+        ("HomeDomain", "Library/Notes/notes.sqlite"): legacy_store(tmp_path / "notes.sqlite", [(81, "Old", 2 * DAY)]),
     })
     notes = NoteExtractor().list_notes(backup)["notes"]
-    assert [(n["note_id"], n["title"]) for n in notes] == [("legacy_5", "Old"), (5, "Recipes")]
+    assert [(n["note_id"], n["title"]) for n in notes] == [("legacy_81", "Old"), (81, "Recipes")]

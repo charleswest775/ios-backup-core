@@ -43,16 +43,16 @@ def _transcripts(tmp_path, folder, texts):
     for rowid, text in texts.items():
         local = tmp_path / "transcripts" / folder.replace("/", "_") / f"{rowid}.transcript"
         local.parent.mkdir(parents=True, exist_ok=True)
-        local.write_bytes(text if isinstance(text, bytes) else transcript_archive(text, 20))
+        local.write_bytes(text if isinstance(text, bytes) else transcript_archive(text, 68))
         files[f"{folder}/{rowid}.transcript"] = str(local)
     return files
 
 
 def _one_store(tmp_path, texts):
     db = _store(tmp_path / "main" / "voicemail.db", [
-        (1, 9001, 1_700_000_000, "+15550000001", 50, LIVE, 0),
-        (2, 9002, 1_700_100_000, "+15550000002", 31, SPAM, 0),
-        (3, 9003, 1_700_200_000, "+15550000003", 12, TRASHED, 1_700_200_500),
+        (1, 1478, 1_700_000_000, "+15550000001", 50, LIVE, 0),
+        (2, 3069, 1_700_100_000, "+15550000002", 52, SPAM, 0),
+        (3, 2654, 1_700_200_000, "+15550000003", 55, TRASHED, 1_700_200_500),
     ])
     return _Backup({
         MAIN: db, **_audio(tmp_path, "Library/Voicemail", 1, 2, 3),
@@ -61,7 +61,7 @@ def _one_store(tmp_path, texts):
 
 
 def test_the_archived_transcript_is_read():
-    assert transcript_text(transcript_archive(WARRANTY, 20)) == WARRANTY
+    assert transcript_text(transcript_archive(WARRANTY, 68)) == WARRANTY
 
 
 def test_every_list_shows_its_transcript(tmp_path):
@@ -78,7 +78,7 @@ def test_a_voicemail_never_transcribed_has_none(tmp_path):
 
 
 def test_a_damaged_transcript_leaves_the_rest(tmp_path):
-    archive = transcript_archive(WARRANTY, 20)
+    archive = transcript_archive(WARRANTY, 68)
     backup = _one_store(tmp_path, {1: archive[: len(archive) // 2], 2: WARRANTY})
     assert {v["id"]: v["transcript"] for v in _list(backup)["voicemails"]} == {2: WARRANTY, 1: ""}
 
@@ -91,17 +91,17 @@ def test_a_transcript_listed_but_not_extracted_is_empty(tmp_path):
 
 def test_the_account_store_has_its_own_transcripts(tmp_path):
     files = _two_stores(tmp_path)
-    files.update(_transcripts(tmp_path, f"Library/Voicemail/{ACCOUNT}", {13: "Only in the account store."}))
-    files.update(_transcripts(tmp_path, "Library/Voicemail", {13: "Main store's ROWID 13 is no voicemail."}))
+    files.update(_transcripts(tmp_path, f"Library/Voicemail/{ACCOUNT}", {69: "Only in the account store."}))
+    files.update(_transcripts(tmp_path, "Library/Voicemail", {69: "Main store's ROWID 69 is no voicemail."}))
     result = _list(_Backup(files))
-    assert result["voicemails"][0]["id"] == f"{ACCOUNT}.13"
+    assert result["voicemails"][0]["id"] == f"{ACCOUNT}.69"
     assert result["voicemails"][0]["transcript"] == "Only in the account store."
 
 
 def test_a_copy_without_a_transcript_takes_the_other_copys(tmp_path):
-    # Main store's 24 is listed (it has audio); only its account copy, 12, was transcribed.
+    # Main store's 24 is listed (it has audio); only its account copy, 68, was transcribed.
     files = _two_stores(tmp_path)
-    files.update(_transcripts(tmp_path, f"Library/Voicemail/{ACCOUNT}", {12: "Transcribed in the other store."}))
+    files.update(_transcripts(tmp_path, f"Library/Voicemail/{ACCOUNT}", {68: "Transcribed in the other store."}))
     by_id = {v["id"]: v["transcript"] for v in _list(_Backup(files))["voicemails"]}
     assert by_id[24] == "Transcribed in the other store."
 

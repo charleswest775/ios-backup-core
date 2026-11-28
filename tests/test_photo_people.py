@@ -2,8 +2,8 @@
 
 The tables follow the iOS 17–26 Photos.sqlite (ZDETECTEDFACE.ZPERSONFORFACE/ZASSETFORFACE)
 and the iOS 13–16 one (ZPERSON/ZASSET), whose columns the harvested schemas in
-backupgen/schemas show. Most groups are never named, and ZPERSON.ZFACECOUNT can be stale
-on a real phone (it's 99 for everyone here on purpose), so counts come from the faces.
+backupgen/schemas show. A group can have no name, and counts come from the faces, not
+ZPERSON.ZFACECOUNT (it's 99 for everyone here on purpose, so a count read from it shows).
 """
 
 import os
