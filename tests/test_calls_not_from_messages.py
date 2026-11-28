@@ -2,11 +2,10 @@
 
 sms.db's item_type 1 and 2 rows used to be read as FaceTime video and audio
 calls. They are group changes: item_type 1 is someone added to or removed from
-a group (group_action_type 0 or 1), item_type 2 a group renamed. On a real
-iOS 27 backup that added dozens of answered, zero-length "calls" from groups,
-many of them long deleted. item_type 6, a FaceTime call or SharePlay in a
-conversation, isn't read either: CallHistory has the call itself, with its
-length and whether it was answered.
+a group (group_action_type 0 or 1), item_type 2 a group renamed, so each one
+became an answered, zero-length "call". item_type 6, a FaceTime call or
+SharePlay in a conversation, isn't read either: CallHistory has the call
+itself, with its length and whether it was answered.
 
 Each sms.db is built from the real table definitions harvested in
 backupgen/schemas, so these rows sit in the columns iOS really ships.

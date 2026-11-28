@@ -21,13 +21,10 @@ from typing import Optional
 
 from backupgen import media
 from backupgen.container import BackupWriter, Device
-from backupgen.filler import add_filler, check_filler
 from backupgen.persona import Persona, PersonaError, Snapshot, load_persona
 from backupgen.writers import calendar as calendar_writer
 from backupgen.writers import calls as calls_writer
 from backupgen.writers import contacts as contacts_writer
-from backupgen.writers import health as health_writer
-from backupgen.writers import legacy_notes as legacy_notes_writer
 from backupgen.writers import messages as messages_writer
 from backupgen.writers import notes as notes_writer
 from backupgen.writers import photos as photos_writer
@@ -45,9 +42,7 @@ EXPECTED = "expected.json"
 # persona/core.py AREAS and its attribute to Persona, beside its neighbours'. Its answer-key
 # sections go after the ones before it, its data type joins DATA_TYPES and its pack options are
 # the ones its Step declares. A Step's kind names its random numbers, its result, its "absent"
-# entry and its options in packs, so a kind is never renamed. A step that writes more of another
-# data type (Step.part_of: legacy_notes, notes.sqlite beside NoteStore) is a writer like the rest
-# but no data type of its own: no "absent" entry, and its data type's sections read its result.
+# entry and its options in packs, so a kind is never renamed.
 #
 # Random numbers: each step draws only from its own stream, ctx.rng = area_random(seed, <its data
 # type>), never from another step's or a shared one, so adding a message, a call or a photo to a
@@ -64,7 +59,6 @@ STEPS = (
     calls_writer.STEP,
     voicemail_writer.STEP,
     notes_writer.STEP,
-    legacy_notes_writer.STEP,  # part of Notes: notes.sqlite, beside NoteStore
     safari_writer.STEP,
     photos_writer.STEP,
     whatsapp_writer.STEP,
@@ -74,7 +68,6 @@ STEPS = (
 
 # Data types OpenExtract reads or is adding that no writer writes yet, with whether Apple leaves
 # them out of unencrypted backups: always "absent" ("none"). A writer for one takes it out of here.
-# Health's two databases are still in every encrypted backup, empty (writers/health.py).
 PLANNED = {"health": True}
 
 # The order of the answer key's "absent" entries from when DATA_TYPES was written by hand, kept so
@@ -90,7 +83,7 @@ def data_types(steps=None) -> tuple[str, ...]:
     checked for clean empty results as well as for content: "none" means the phone has none;
     "encrypted_only" means Apple leaves it out of unencrypted backups.
     """
-    kinds = [step.kind for step in (STEPS if steps is None else steps) if step.part_of is None] + list(PLANNED)
+    kinds = [step.kind for step in (STEPS if steps is None else steps)] + list(PLANNED)
     return tuple([k for k in _ABSENT_ORDER if k in kinds] + [k for k in kinds if k not in _ABSENT_ORDER])
 
 
@@ -152,16 +145,10 @@ def generate(
     iterations: str = "fast",
     seed: Optional[int] = None,
     persona: Optional[Persona] = None,
-    filler: Optional[dict] = None,
 ) -> Path:
-    """Write the backup for one snapshot into ``out_dir``. Returns the backup folder.
-
-    ``filler`` pads Manifest.db with many more rows, which the answer key leaves out
-    (filler.py: ``{"files": 20000, "domains": 300, "seed": 1}``); None, the default, adds none.
-    """
+    """Write the backup for one snapshot into ``out_dir``. Returns the backup folder."""
     persona = persona or load_persona(persona_id)
     check_options(persona)
-    filler = check_filler(filler)
     snapshot = persona.snapshots[snapshot_id]
     seed = default_seed(persona.id, snapshot_id, password is not None) if seed is None else seed
     rng = random.Random(seed)  # only the container's seed comes from here; each step has its own (area_random)
@@ -180,8 +167,7 @@ def generate(
     identity = hashlib.sha256(f"{persona.id}/{snapshot.product_type}".encode()).digest()
     device.fill_identifiers(random.Random(int.from_bytes(identity[:8], "big")))
     writer = BackupWriter(out_dir, device, snapshot.backup_date, snapshot.container,
-                          password=password, iterations=iterations, seed=rng.getrandbits(64), host=snapshot.host,
-                          apps=snapshot.apps)
+                          password=password, iterations=iterations, seed=rng.getrandbits(64), host=snapshot.host)
 
     with tempfile.TemporaryDirectory(prefix="backupgen-") as tmp:
         renderer, contact_guids = media.Renderer(persona, snapshot), {}
@@ -193,9 +179,6 @@ def generate(
             result = step.run(ctx)
             if result is not None:
                 written[step.kind] = result
-        health_writer.write_empty(writer, snapshot.schema, Path(tmp))
-    if filler:
-        add_filler(writer, filler)
 
     backup_dir = writer.finalize()
 
@@ -218,21 +201,13 @@ def answer_key(persona: Persona, snapshot_id: str, device: Device, password: Opt
         "backup_date": snapshot.backup_date.isoformat(),
         "encrypted": password is not None,
         "password": password,
-        # What made it, which decides Info.plist (container.Host): a "pymobiledevice3" backup, the
-        # way OpenExtract makes them, has no "Last Backup Date", so only Status.plist and
-        # Manifest.plist date it.
-        "host": snapshot.host.kind,
-        # The apps the phone has (bundle ids), which Info.plist and Manifest.plist list, whatever
-        # data of theirs the backup holds: WhatsApp here with no "whatsapp" section is the app on
-        # a phone whose chats aren't in the backup.
-        "apps": [app.bundle_id for app in snapshot.apps],
     }
     for step in STEPS:
         for section, value in step.sections(persona, written).items():
             if section in key or section == "absent":
                 raise ValueError(f"{step.kind}: answer-key section {section!r} is already taken")
             key[section] = value
-    present = {step.part_of or step.kind for step in STEPS
+    present = {step.kind for step in STEPS
                if step.kind in written and (written[step.kind] or step.present_if_written)}
     left_out = {step.kind for step in STEPS
                 if step.encrypted_only and password is None and step.on_phone is not None and step.on_phone(persona)}

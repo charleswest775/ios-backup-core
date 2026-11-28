@@ -2,12 +2,11 @@
 
 A voicemail with a trashed_date is in Deleted, so is one with 0x8 and no
 trashed_date, and one with 0x80 is in Spam. Every value below is made up. Besides
-the bits the reader knows (0x1 heard, 0x8 deleted, 0x80 spam, and 0x2), the flag
-words carry a bit nothing here gives a meaning to (0x40000), so the reader is seen
-to ignore it.
+the bits the reader reads (0x1 heard, 0x8 deleted, 0x80 spam), the flag words carry
+bits it gives no meaning to (0x40000 and 0x200000), so the reader is seen to ignore them.
 
-OE-79 listed spam among the voicemails; OE-85 (iOS 18.7.2) listed three the
-phone didn't show and missed the one it did.
+OE-79 listed spam among the voicemails; OE-85 listed some that should have been
+left out and missed some that should have been listed.
 """
 
 import os
@@ -31,12 +30,12 @@ MAIN = "Library/Voicemail/voicemail.db"
 ACCOUNT = "A-0B1C2D3E-4F50-4A6B-8C7D-9E0F1A2B3C4D"
 ACCOUNT_DB = f"Library/Voicemail/{ACCOUNT}/voicemail.db"
 
-LIVE = 0x40003       # heard, plus a bit with no meaning here
-UNHEARD = 0x40002
-SPAM = 0x40082
-TRASHED = 0x4000A     # always with a trashed_date
-DELETED_LONG_AGO = 0x4000B  # 0x8 and no trashed_date: in Deleted
-SPAM_TRASHED = 0x4008A
+LIVE = 0x240001       # heard, plus bits with no meaning here
+UNHEARD = 0x240000
+SPAM = 0x240080
+TRASHED = 0x240008     # always with a trashed_date
+DELETED_LONG_AGO = 0x240009  # 0x8 and no trashed_date: in Deleted
+SPAM_TRASHED = 0x240088
 SPAM_DELETED = 0x40088
 
 
@@ -96,16 +95,16 @@ def _list(backup, **kwargs):
 @pytest.mark.parametrize("flags, trashed_date, folder", [
     (LIVE, 0, "voicemail"),
     (UNHEARD, None, "voicemail"),
-    (3, 0, "voicemail"),
+    (0x200001, 0, "voicemail"),
     (SPAM, 0, "spam"),
-    (0x82, 0, "spam"),
+    (0x200080, 0, "spam"),
     (TRASHED, 720000000, "deleted"),
     (DELETED_LONG_AGO, 0, "deleted"),
     (SPAM_TRASHED, 720000000, "deleted"),  # spam that was then deleted: in Deleted, not Spam
     (0, 720000000, "deleted"),
     (None, None, "voicemail"),
 ])
-def test_folder_follows_the_phone(flags, trashed_date, folder):
+def test_folder_follows_the_flags_and_trashed_date(flags, trashed_date, folder):
     assert folder_of(flags, trashed_date) == folder
 
 
@@ -127,11 +126,11 @@ def test_spam_and_deleted_are_separate_marks(flags, trashed_date, spam, deleted)
 @pytest.fixture
 def one_store(tmp_path):
     db = _store(tmp_path / "main" / "voicemail.db", [
-        (1, 0, 1_500_000_000, "+15550000001", 50, LIVE, 0),
-        (2, 0, 1_510_000_000, "+15550000002", 51, DELETED_LONG_AGO, 0),
-        (3, 9003, 1_700_000_000, "+15550000003", 52, TRASHED, 1_700_000_500),
-        (4, 9001, 1_700_200_000, "+15550000004", 53, SPAM, 0),
-        (5, 9002, 1_700_300_000, "+15550000005", 54, LIVE, 0),
+        (1, 3817, 1_329_020_000, "+15550000001", 50, LIVE, 0),
+        (2, 8551, 1_433_910_000, "+15550000002", 51, DELETED_LONG_AGO, 0),
+        (3, 2654, 1_652_870_000, "+15550000003", 52, TRASHED, 1_652_877_190),
+        (4, 1478, 1_700_200_000, "+15550000004", 53, SPAM, 0),
+        (5, 3069, 1_700_300_000, "+15550000005", 54, LIVE, 0),
     ])
     return _Backup({MAIN: db, **_audio(tmp_path, "Library/Voicemail", 1, 2, 3, 4, 5)})
 
@@ -163,9 +162,9 @@ def test_each_voicemail_says_spam_and_deleted(one_store):
 
 def test_a_deleted_spam_voicemail_keeps_its_spam_mark(tmp_path):
     db = _store(tmp_path / "main" / "voicemail.db", [
-        (1, 9001, 1_700_000_000, "+15550000004", 53, SPAM, 0),
-        (2, 9002, 1_701_000_000, "+15550000006", 41, SPAM_TRASHED, 1_701_000_900),  # spam, then deleted
-        (3, 9003, 1_702_000_000, "+15550000007", 42, SPAM_DELETED, 0),              # likewise, no trashed_date
+        (1, 1478, 1_700_000_000, "+15550000004", 53, SPAM, 0),
+        (2, 3069, 1_701_000_000, "+15550000006", 64, SPAM_TRASHED, 1_701_000_900),  # spam, then deleted
+        (3, 2654, 1_702_000_000, "+15550000007", 59, SPAM_DELETED, 0),              # likewise, no trashed_date
     ])
     result = _list(_Backup({MAIN: db}), include_deleted=True)
     assert [(v["id"], v["folder"], v["is_spam"], v["is_deleted"]) for v in result["voicemails"]] == [
@@ -179,8 +178,8 @@ def test_a_deleted_spam_voicemail_keeps_its_spam_mark(tmp_path):
 def test_a_saved_contacts_number_is_kept(tmp_path):
     """contact_name is the address book's name; phone_number stays the number."""
     db = _store(tmp_path / "main" / "voicemail.db", [
-        (1, 9001, 1_700_000_000, "+15550000004", 53, SPAM, 0),
-        (2, 9002, 1_701_000_000, "+15550000099", 41, LIVE, 0),
+        (1, 1478, 1_700_000_000, "+15550000004", 53, SPAM, 0),
+        (2, 3069, 1_701_000_000, "+15550000099", 64, LIVE, 0),
     ])
     result = VoicemailExtractor().list_voicemails(_Backup({MAIN: db}), contacts={"+15550000004": "Dentist"})
     assert [(v["phone_number"], v["contact_name"]) for v in result["voicemails"]] == [
@@ -190,7 +189,9 @@ def test_a_saved_contacts_number_is_kept(tmp_path):
 
 
 def test_only_deleted_ones_is_no_records_with_counts(tmp_path):
-    db = _store(tmp_path / "main" / "voicemail.db", [(1, 5, 1_700_000_000, "+15550000001", 9, TRASHED, 1_700_000_100)])
+    db = _store(tmp_path / "main" / "voicemail.db", [
+        (1, 2213, 1_684_940_000, "+15550000001", 38, TRASHED, 1_684_942_540),
+    ])
     result = _list(_Backup({MAIN: db}))
     assert result["voicemails"] == []
     assert result["empty_reason"] == "no_records"
@@ -201,37 +202,37 @@ def _two_stores(tmp_path):
     """An account store that repeats the main store's rows under other ROWIDs and
     remote_uids, and adds one."""
     main = _store(tmp_path / "main" / "voicemail.db", [
-        (21, 5001, 1_700_000_000, "+15550000010", 12, SPAM, 0),
-        (22, 5002, 1_700_100_000, "+15550000011", 25, LIVE, 0),
-        (23, 5003, 1_700_200_000, "+15550000012", 6, TRASHED, 1_700_250_000),
-        (24, 5004, 1_700_300_000, "+15550000013", 30, LIVE, 0),
+        (21, 8346, 1_700_000_000, "+15550000010", 47, SPAM, 0),
+        (22, 8159, 1_700_100_000, "+15550000011", 88, LIVE, 0),
+        (23, 8572, 1_700_200_000, "+15550000012", 83, TRASHED, 1_700_250_000),
+        (24, 8427, 1_700_300_000, "+15550000013", 49, LIVE, 0),
     ])
     account = _store(tmp_path / "acct" / "voicemail.db", [
-        (1, 6001, 1_700_000_000, "+15550000010", 12, LIVE, 0),
-        (2, 6002, 1_700_100_000, "+15550000011", 25, LIVE, 0),
-        (3, 6003, 1_700_200_000, "+15550000012", 6, LIVE, 0),
-        (12, 6004, 1_700_300_000, "+15550000013", 30, LIVE, 0),
-        (13, 6005, 1_700_400_000, "+15550000014", 31, LIVE, 0),  # only here
+        (1, 7453, 1_700_000_000, "+15550000010", 47, LIVE, 0),
+        (2, 2381, 1_700_100_000, "+15550000011", 88, LIVE, 0),
+        (3, 4731, 1_700_200_000, "+15550000012", 83, LIVE, 0),
+        (68, 7394, 1_700_300_000, "+15550000013", 49, LIVE, 0),
+        (69, 4968, 1_700_400_000, "+15550000014", 80, LIVE, 0),  # only here
     ])
     return {
         MAIN: main, ACCOUNT_DB: account,
         **_audio(tmp_path, "Library/Voicemail", 21, 22, 23, 24),
-        **_audio(tmp_path, f"Library/Voicemail/{ACCOUNT}", 1, 2, 3, 12, 13),
+        **_audio(tmp_path, f"Library/Voicemail/{ACCOUNT}", 1, 2, 3, 68, 69),
     }
 
 
 def test_a_voicemail_in_two_stores_is_listed_once(tmp_path):
     result = _list(_Backup(_two_stores(tmp_path)), include_deleted=True)
     assert [(v["id"], v["folder"]) for v in result["voicemails"]] == [
-        (f"{ACCOUNT}.13", "voicemail"), (24, "voicemail"), (23, "deleted"), (22, "voicemail"), (21, "spam"),
+        (f"{ACCOUNT}.69", "voicemail"), (24, "voicemail"), (23, "deleted"), (22, "voicemail"), (21, "spam"),
     ]
     assert result["counts"] == {"voicemail": 3, "spam": 1, "deleted": 1}
 
 
 def test_a_voicemail_only_in_the_account_store_plays(tmp_path):
     backup = _Backup(_two_stores(tmp_path))
-    path = VoicemailExtractor().get_audio_path(backup, f"{ACCOUNT}.13")
-    assert path == backup.files[f"Library/Voicemail/{ACCOUNT}/13.amr"]
+    path = VoicemailExtractor().get_audio_path(backup, f"{ACCOUNT}.69")
+    assert path == backup.files[f"Library/Voicemail/{ACCOUNT}/69.amr"]
 
 
 def test_the_copy_with_audio_is_the_one_listed(tmp_path):
@@ -239,15 +240,15 @@ def test_the_copy_with_audio_is_the_one_listed(tmp_path):
     del files["Library/Voicemail/24.amr"]  # the main store's copy lost its audio
     backup = _Backup(files)
     newest_two = [v["id"] for v in _list(backup)["voicemails"][:2]]
-    assert newest_two == [f"{ACCOUNT}.13", f"{ACCOUNT}.12"]
-    assert VoicemailExtractor().get_audio_path(backup, f"{ACCOUNT}.12")
+    assert newest_two == [f"{ACCOUNT}.69", f"{ACCOUNT}.68"]
+    assert VoicemailExtractor().get_audio_path(backup, f"{ACCOUNT}.68")
 
 
 def test_deleted_in_one_store_is_deleted(tmp_path):
     files = _two_stores(tmp_path)
     account = files[ACCOUNT_DB]
     conn = sqlite3.connect(account)
-    conn.execute("UPDATE voicemail SET flags = ?, trashed_date = 1700400100 WHERE ROWID IN (12, 13)", (TRASHED,))
+    conn.execute("UPDATE voicemail SET flags = ?, trashed_date = 1700400100 WHERE ROWID IN (68, 69)", (TRASHED,))
     conn.commit()
     conn.close()
     result = _list(_Backup(files))
@@ -270,7 +271,7 @@ def test_spam_in_one_store_and_deleted_in_another_is_both(tmp_path):
 def test_rows_say_spam_and_deleted_for_other_readers(tmp_path):
     rows = VoicemailExtractor().voicemail_rows(_Backup(_two_stores(tmp_path)))["rows"]
     assert {(r["id"], r["is_spam"], r["is_deleted"]) for r in rows} == {
-        (f"{ACCOUNT}.13", False, False), (24, False, False), (23, False, True),
+        (f"{ACCOUNT}.69", False, False), (24, False, False), (23, False, True),
         (22, False, False), (21, True, False),
     }
 
@@ -279,32 +280,32 @@ def test_twins_within_one_store_stay_apart(tmp_path):
     """Two rows in the main store with the same date, length and caller (other
     remote_uids) are two voicemails."""
     db = _store(tmp_path / "main" / "voicemail.db", [
-        (41, 7001, 1_700_500_000, "+15550000020", 9, TRASHED, 1_700_500_600),
-        (43, 7002, 1_700_500_000, "+15550000020", 9, TRASHED, 1_700_500_600),
+        (41, 7261, 1_700_500_000, "+15550000020", 57, TRASHED, 1_700_503_170),
+        (66, 5308, 1_700_500_000, "+15550000020", 57, TRASHED, 1_700_503_170),
     ])
     result = _list(_Backup({MAIN: db}), include_deleted=True)
-    assert [v["id"] for v in result["voicemails"]] == [41, 43]
+    assert [v["id"] for v in result["voicemails"]] == [41, 66]
 
 
 def test_twins_each_keep_their_own_copy(tmp_path):
     """Two rows for one message in the main store, each with a copy in the account store: still two, not three."""
     main = _store(tmp_path / "main" / "voicemail.db", [
-        (41, 7001, 1_700_500_000, "+15550000020", 9, LIVE, 0),
-        (43, 7002, 1_700_500_000, "+15550000020", 9, LIVE, 0),
+        (41, 7261, 1_700_500_000, "+15550000020", 57, LIVE, 0),
+        (66, 5308, 1_700_500_000, "+15550000020", 57, LIVE, 0),
     ])
     account = _store(tmp_path / "acct" / "voicemail.db", [
-        (1, 8001, 1_700_500_000, "+15550000020", 9, 0x3, 0),
-        (2, 8002, 1_700_500_000, "+15550000020", 9, 0x3, 0),
+        (1, 8001, 1_700_500_000, "+15550000020", 57, 0x200001, 0),
+        (2, 8002, 1_700_500_000, "+15550000020", 57, 0x200001, 0),
     ])
-    files = {MAIN: main, ACCOUNT_DB: account, **_audio(tmp_path, "Library/Voicemail", 41, 43),
+    files = {MAIN: main, ACCOUNT_DB: account, **_audio(tmp_path, "Library/Voicemail", 41, 66),
              **_audio(tmp_path, f"Library/Voicemail/{ACCOUNT}", 1, 2)}
-    assert [v["id"] for v in _list(_Backup(files))["voicemails"]] == [41, 43]
+    assert [v["id"] for v in _list(_Backup(files))["voicemails"]] == [41, 66]
 
 
 def test_an_account_store_alone_is_read(tmp_path):
-    account = _store(tmp_path / "acct" / "voicemail.db", [(3, 7, 1_700_600_000, "+15550000030", 15, LIVE, 0)])
+    account = _store(tmp_path / "acct" / "voicemail.db", [(46, 1926, 1_700_600_000, "+15550000030", 39, LIVE, 0)])
     result = _list(_Backup({ACCOUNT_DB: account}))
-    assert [v["id"] for v in result["voicemails"]] == [f"{ACCOUNT}.3"]
+    assert [v["id"] for v in result["voicemails"]] == [f"{ACCOUNT}.46"]
 
 
 def test_an_unreadable_account_store_leaves_the_main_one_listed(tmp_path):
@@ -332,7 +333,7 @@ def test_an_old_number_id_still_plays(one_store):
 def test_calls_get_each_voicemail_once_and_no_deleted_ones(tmp_path):
     calls = CallExtractor()._read_voicemails_as_calls(_Backup(_two_stores(tmp_path)), {})
     assert sorted(c["call_id"] for c in calls) == sorted(
-        ["vm_21", "vm_22", "vm_24", f"vm_{ACCOUNT}.13"]
+        ["vm_21", "vm_22", "vm_24", f"vm_{ACCOUNT}.69"]
     )
 
 
@@ -342,7 +343,7 @@ def test_a_schema_without_some_columns_still_lists(tmp_path):
     path.parent.mkdir()
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE voicemail (ROWID INTEGER PRIMARY KEY, sender TEXT, date INTEGER)")
-    conn.execute("INSERT INTO voicemail VALUES (1, '+15550000040', 1700000000)")
+    conn.execute("INSERT INTO voicemail VALUES (1, '+15550000040', 1596750000)")
     conn.commit()
     conn.close()
     result = _list(_Backup({MAIN: str(path)}))
@@ -358,8 +359,8 @@ def test_a_schema_without_some_columns_still_lists(tmp_path):
 ])
 def test_a_copy_a_little_different_is_still_one_voicemail(tmp_path, copy_date, copy_sender):
     """A line's copy can give the number without its "+" or a date a second off; it's the same voicemail."""
-    main = _store(tmp_path / "main" / "voicemail.db", [(31, 5004, 1_700_000_000, "+15550000013", 30, LIVE, 0)])
-    account = _store(tmp_path / "acct" / "voicemail.db", [(3, 6004, copy_date, copy_sender, 30, 0x3, 0)])
+    main = _store(tmp_path / "main" / "voicemail.db", [(31, 8427, 1_700_000_000, "+15550000013", 49, LIVE, 0)])
+    account = _store(tmp_path / "acct" / "voicemail.db", [(3, 7394, copy_date, copy_sender, 49, 0x200001, 0)])
     files = {MAIN: main, ACCOUNT_DB: account, **_audio(tmp_path, "Library/Voicemail", 31),
              **_audio(tmp_path, f"Library/Voicemail/{ACCOUNT}", 3)}
     result = _list(_Backup(files))
@@ -372,23 +373,23 @@ def test_a_copy_a_little_different_is_still_one_voicemail(tmp_path, copy_date, c
 
 def test_a_copy_without_audio_beside_it_gives_way_to_the_one_with(tmp_path):
     """The main row's .amr is gone and the line's copy, without its "+", has one: the copy is listed and plays."""
-    main = _store(tmp_path / "main" / "voicemail.db", [(31, 5004, 1_700_000_000, "+15550000013", 30, LIVE, 0)])
-    account = _store(tmp_path / "acct" / "voicemail.db", [(3, 6004, 1_700_000_000, "15550000013", 30, 0x3, 0)])
+    main = _store(tmp_path / "main" / "voicemail.db", [(31, 8427, 1_700_000_000, "+15550000013", 49, LIVE, 0)])
+    account = _store(tmp_path / "acct" / "voicemail.db", [(3, 7394, 1_700_000_000, "15550000013", 49, 0x200001, 0)])
     files = {MAIN: main, ACCOUNT_DB: account, **_audio(tmp_path, f"Library/Voicemail/{ACCOUNT}", 3)}
     assert [v["id"] for v in _list(_Backup(files))["voicemails"]] == [f"{ACCOUNT}.3"]
 
 
 def test_two_seconds_apart_are_two_voicemails(tmp_path):
-    main = _store(tmp_path / "main" / "voicemail.db", [(31, 5004, 1_700_000_000, "+15550000013", 30, LIVE, 0)])
-    account = _store(tmp_path / "acct" / "voicemail.db", [(3, 6004, 1_700_000_002, "+15550000013", 30, 0x3, 0)])
+    main = _store(tmp_path / "main" / "voicemail.db", [(31, 8427, 1_700_000_000, "+15550000013", 49, LIVE, 0)])
+    account = _store(tmp_path / "acct" / "voicemail.db", [(3, 7394, 1_700_000_002, "+15550000013", 49, 0x200001, 0)])
     assert len(_list(_Backup({MAIN: main, ACCOUNT_DB: account}))["voicemails"]) == 2
 
 
 def test_a_caller_with_no_number_is_unknown(tmp_path):
     """No caller ID: sender NULL. The list says "Unknown", as Calls does, and has no number for it (#310)."""
     db = _store(tmp_path / "main" / "voicemail.db", [
-        (1, 9001, 1_700_000_000, None, 5, LIVE, 0),
-        (2, 9002, 1_700_000_100, "", 6, LIVE, 0),
+        (1, 1478, 1_700_000_000, None, 86, LIVE, 0),
+        (2, 3069, 1_700_000_100, "", 75, LIVE, 0),
     ])
     result = VoicemailExtractor().list_voicemails(_Backup({MAIN: db}), contacts={"": "Nobody"})
     assert [(v["phone_number"], v["contact_name"]) for v in result["voicemails"]] == [("", "Unknown"), ("", "Unknown")]

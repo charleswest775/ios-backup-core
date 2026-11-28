@@ -10,13 +10,14 @@ Where an iPhone keeps voicemail
 -------------------------------
 ``Library/Voicemail/voicemail.db``, with each message's audio beside it as
 ``<ROWID>.amr``. This reader also reads any per-account store,
-``Library/Voicemail/A-<UUID>/voicemail.db``, with its own audio. A row there
-with the same date, length and caller as a row in another store, under any
-ROWID and remote_uid, is taken as the same voicemail and listed once; so is
-one whose number lacks its "+", or whose date is a second off.
+``Library/Voicemail/A-<UUID>/voicemail.db``, with its own audio. Rows in two
+stores are taken as one voicemail, and listed once, when they have the same
+length and caller and dates at most a second apart; callers are compared by
+the digits of their numbers, so a "+" or other formatting doesn't matter.
+ROWID and remote_uid aren't compared.
 
-voicemail.db also has a ``deleted`` table with the same columns. This reader
-doesn't list its rows; whether the Phone app does isn't known.
+The rows of a ``deleted`` table, which voicemail.db can have beside
+``voicemail``, aren't listed.
 
 Which list a voicemail is in
 ----------------------------
@@ -153,7 +154,7 @@ class VoicemailExtractor:
         ``transcript_file`` (the path of its ``.transcript`` in the backup, or
         None) and ``transcript`` (voicemail.db's own column, empty on every
         schema seen so far). The transcript file isn't read here, so readers that
-        only count voicemails (calls, statistics) don't open hundreds of files;
+        only count voicemails (calls, statistics) don't open a file per voicemail;
         ``read_transcript`` reads one. For readers that count or list
         voicemails, so they agree with the Voicemail list.
         """

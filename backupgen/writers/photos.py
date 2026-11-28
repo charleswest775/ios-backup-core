@@ -15,8 +15,8 @@ Rows follow what iOS 13–26 write:
   the linked card's ABPerson.guid, ZMERGETARGETPERSON for a group merged into another,
   ZDETECTIONTYPE 1 for a person, 3 a dog, 4 a cat) and a ZDETECTEDFACE row per face, its
   box in ZCENTERX/ZCENTERY/ZSIZE (fractions of the photo). Its links are ZPERSON/ZASSET
-  before iOS 17 and ZPERSONFORFACE/ZASSETFORFACE from it. A real phone's ZFACECOUNT is
-  often stale; here it's right.
+  before iOS 17 and ZPERSONFORFACE/ZASSETFORFACE from it. ZFACECOUNT is the person's number
+  of faces; ios_backup_core counts the faces rather than reading it.
 """
 
 from __future__ import annotations

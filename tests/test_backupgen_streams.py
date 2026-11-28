@@ -1,7 +1,7 @@
 """backupgen gives each data type its own random numbers (generate.area_random).
 
-So adding a chat, a contact, a call, a voicemail, a note (to NoteStore or the old notes.sqlite), a
-Safari visit, a photo, a WhatsApp chat, a calendar event or a voice memo to a pack (one case per writer) changes only the contents of that
+So adding a chat, a contact, a call, a voicemail, a note, a Safari visit, a photo, a WhatsApp chat,
+a calendar event or a voice memo to a pack (one case per writer) changes only the contents of that
 data type's part of the backup and of its answer key (the
 contact goes before a card the People album links to, so Photos is checked for leaks through
 ctx.contact_guids); the same snapshot comes out byte for byte the same in any
@@ -100,15 +100,9 @@ def _add_note(pack: Path) -> None:
         "created: 2021-01-05 09:00\nmodified: 2021-01-05 09:30\n\nAdded note\n[ ] One\n[x] Two\n", encoding="utf-8")
 
 
-def _add_legacy_note(pack: Path) -> None:
-    # Before every other legacy note, so all of notes.sqlite's draws move.
-    (pack / "notes" / "added-legacy.txt").write_text(
-        "store: legacy\ncreated: 2021-01-01 09:00\n\nAdded old note\nKept in notes.sqlite\n", encoding="utf-8")
-
-
 def _add_voicemail(pack: Path) -> None:
     path = pack / "voicemails.txt"
-    path.write_text("== 2021-01-04\n10:00 casey 12s: A voicemail the streams test added.\n"
+    path.write_text("== 2021-01-04\n10:00 casey 47s: A voicemail the streams test added.\n"
                     + path.read_text(encoding="utf-8"), encoding="utf-8")
 
 
@@ -181,15 +175,11 @@ CASES = {
               lambda domain, path: (domain, path) == ("HomeDomain", "Library/CallHistoryDB/CallHistory.storedata")),
     "notes": (_add_note, "notes", {"notes"},
               lambda domain, path: domain == "AppDomainGroup-group.com.apple.notes"),
-    # Part of Notes: a note in the old notes.sqlite shows in "notes" and changes only that file.
-    "legacy_notes": (_add_legacy_note, "notes", {"notes"},
-                     lambda domain, path: (domain, path) == ("HomeDomain", "Library/Notes/notes.sqlite")),
     # A voicemail with no missed call in calls.txt adds that call to call history, and, being one
     # more draw in Calls' own numbers, re-draws the seconds and ids of the calls after it, so Calls
     # may change too. This one is dated before every call, so they all move;
     # test_a_voicemail_after_every_call_keeps_every_call checks that Calls changes no more than that.
-    # It also takes a ROWID, so the removed voicemails' (in voicemail.db's deleted table) move up one.
-    "voicemail": (_add_voicemail, "voicemails", {"voicemails", "removed_voicemails", "calls"},
+    "voicemail": (_add_voicemail, "voicemails", {"voicemails", "calls"},
                   lambda domain, path: (domain == "HomeDomain" and path.startswith("Library/Voicemail/"))
                   or (domain, path) == ("HomeDomain", "Library/CallHistoryDB/CallHistory.storedata")),
     "photos": (_add_photo, "photos", {"photos", "photo_people"},
@@ -262,13 +252,13 @@ def test_a_voicemail_after_every_call_keeps_every_call(tmp_path, baseline):
     pack = _pack(tmp_path / "packs")
     path = pack / "voicemails.txt"
     path.write_text(path.read_text(encoding="utf-8").rstrip("\n")
-                    + "\n== 2025-12-30\n10:00 casey 12s: A voicemail after every call.\n", encoding="utf-8")
+                    + "\n== 2025-06-01\n10:00 casey 81s: A voicemail after every call.\n", encoding="utf-8")
     out = tmp_path / "out"
     generate("testpersona", "ios26", out, password=PASSWORD, persona=load_persona("testpersona", root=pack.parent))
     before, after = baseline[PASSWORD][0]["calls"], _expected(out)["calls"]
     assert len(after) == len(before) + 1
     assert [_canonical(call) for call in after[:-1]] == [_canonical(call) for call in before]
-    assert after[-1]["date"].startswith("2025-12-30T10:00:")  # 10:00 GMT
+    assert after[-1]["date"].startswith("2025-06-01T09:00:")  # 10:00 BST
     assert (after[-1]["address"], after[-1]["outgoing"], after[-1]["duration"]) == ("+447700900005", False, 0)
 
 
@@ -358,7 +348,6 @@ _DATABASES = {
     "calls": ("HomeDomain", "Library/CallHistoryDB/CallHistory.storedata"),
     "voicemail": ("HomeDomain", "Library/Voicemail/voicemail.db"),
     "notes": ("AppDomainGroup-group.com.apple.notes", "NoteStore.sqlite"),
-    "legacy_notes": ("HomeDomain", "Library/Notes/notes.sqlite"),
     "browser_history": ("HomeDomain", "Library/Safari/History.db"),
     "photos": ("CameraRollDomain", "Media/PhotoData/Photos.sqlite"),
 }
