@@ -157,3 +157,57 @@ class TestGetMessagesDateFilter:
         result = self._page(limit=3)
         assert result["total"] == 20
         assert self._ids(result) == [18, 19, 20]
+
+
+def _build_mixed_units_db(path: str) -> None:
+    """Chat 1 again, one message a day, but days 1-5 store their dates in
+    seconds (as rows from before iOS 11 can) and days 6-20 in nanoseconds.
+    The oldest row is in seconds, so a filter that picks one unit from a
+    sample row gets it wrong for days 6-20 (feedback#221)."""
+    _build_sms_db(path)
+    conn = sqlite3.connect(path)
+    for n in range(1, 6):
+        conn.execute("UPDATE message SET date = ? WHERE ROWID IN (?, ?)",
+                     (int(iso_to_apple(_day(n))), n, 100 + n))
+    conn.commit()
+    conn.close()
+
+
+class TestMixedDateUnits:
+    def setup_method(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        sms_path = os.path.join(self._tmpdir.name, "sms.db")
+        _build_mixed_units_db(sms_path)
+        self.extractor = MessageExtractor()
+        self.backup = _FakeBackup(sms_path)
+
+    def teardown_method(self):
+        self.extractor.close()
+        self._tmpdir.cleanup()
+
+    def _ids(self, **dates):
+        result = self.extractor.get_messages(self.backup, CHAT, {}, offset=0, limit=50, **dates)
+        return result["total"], [m["message_id"] for m in result["messages"]]
+
+    def test_unfiltered_reads_every_day_with_its_own_date(self):
+        result = self.extractor.get_messages(self.backup, CHAT, {}, offset=0, limit=50)
+        assert [m["date"][:10] for m in result["messages"]] == [f"2023-01-{n:02d}" for n in range(1, 21)]
+
+    def test_range_of_nanosecond_days(self):
+        assert self._ids(date_from=_day(10), date_to=_day(14)) == (5, [10, 11, 12, 13, 14])
+
+    def test_range_of_second_days(self):
+        assert self._ids(date_from=_day(2), date_to=_day(4)) == (3, [2, 3, 4])
+
+    def test_range_across_the_switch(self):
+        assert self._ids(date_from=_day(4), date_to=_day(7)) == (4, [4, 5, 6, 7])
+
+    def test_open_ended_ranges(self):
+        assert self._ids(date_from=_day(18)) == (3, [18, 19, 20])
+        assert self._ids(date_to=_day(2)) == (2, [1, 2])
+        assert self._ids(date_from=_day(3))[0] == 18
+
+    def test_search_keeps_both_kinds(self):
+        result = self.extractor.search_messages(
+            self.backup, "chat 1 day", {}, CHAT, date_from=_day(4), date_to=_day(7))
+        assert sorted(r["message_id"] for r in result["results"]) == [4, 5, 6, 7]

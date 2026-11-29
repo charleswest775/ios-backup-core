@@ -90,3 +90,33 @@ class TestDetectTimestampFormat:
         # One below threshold → seconds; threshold itself → nanoseconds
         assert detect_timestamp_format(NANOSECOND_THRESHOLD - 1) == "seconds"
         assert detect_timestamp_format(NANOSECOND_THRESHOLD + 1) == "nanoseconds"
+
+
+class TestAppleDateRangeSql:
+    """apple_date_range_sql matches seconds and nanosecond dates alike."""
+
+    def _keeps(self, value, date_from=None, date_to=None):
+        import sqlite3
+        from ios_backup_core.timestamps import apple_date_range_sql
+        sql, params = apple_date_range_sql("d", date_from, date_to)
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE t (d INTEGER)")
+        conn.execute("INSERT INTO t VALUES (?)", (value,))
+        where = f" WHERE {sql}" if sql else ""
+        return conn.execute(f"SELECT COUNT(*) FROM t{where}", params).fetchone()[0] == 1
+
+    def test_no_dates_is_no_condition(self):
+        from ios_backup_core.timestamps import apple_date_range_sql
+        assert apple_date_range_sql("d") == ("", [])
+        assert apple_date_range_sql("d", "not a date") == ("", [])
+
+    def test_both_units_inside_and_outside(self):
+        from ios_backup_core.timestamps import iso_to_apple
+        inside, outside = "2020-06-15T12:00:00+00:00", "2021-06-15T12:00:00+00:00"
+        for ns in (False, True):
+            raw_in = int(iso_to_apple(inside, nanoseconds=ns))
+            raw_out = int(iso_to_apple(outside, nanoseconds=ns))
+            assert self._keeps(raw_in, "2020-01-01", "2020-12-31")
+            assert not self._keeps(raw_out, "2020-01-01", "2020-12-31")
+            assert self._keeps(raw_out, date_from="2021-01-01")
+            assert not self._keeps(raw_out, date_to="2020-12-31")
