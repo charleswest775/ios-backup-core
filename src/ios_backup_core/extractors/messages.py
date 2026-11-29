@@ -27,7 +27,7 @@ from ios_backup_core.text import (
     parse_link_payload,
     clean_message_text,
 )
-from ios_backup_core.timestamps import apple_to_iso, iso_to_apple
+from ios_backup_core.timestamps import apple_date_range_sql, apple_to_iso
 
 # What list_conversations says for an sms.db from iOS 5 or earlier.
 LEGACY_SMS_DB_MESSAGE = (
@@ -319,16 +319,11 @@ class MessageExtractor:
 
             date_clauses = []
             date_params: list = [chat_id]
-            if date_from or date_to:
-                ns = self._pragma_cache[db_path]['uses_nanoseconds']
-                apple_from = iso_to_apple(date_from, nanoseconds=ns) if date_from else None
-                apple_to_val = iso_to_apple(date_to, nanoseconds=ns) if date_to else None
-                if apple_from is not None:
-                    date_clauses.append("m.date >= ?")
-                    date_params.append(apple_from)
-                if apple_to_val is not None:
-                    date_clauses.append("m.date <= ?")
-                    date_params.append(apple_to_val)
+            # Seconds or nanoseconds, row by row (apple_date_range_sql)
+            date_sql, range_params = apple_date_range_sql("m.date", date_from, date_to)
+            if date_sql:
+                date_clauses.append(date_sql)
+                date_params += range_params
             where_extra = (" AND " + " AND ".join(date_clauses)) if date_clauses else ""
             # The date clauses need their own message join in the page subquery.
             # Without it m.date is the outer row's date, so LIMIT/OFFSET would
@@ -638,16 +633,10 @@ class MessageExtractor:
                 sql += " AND cmj.chat_id = ?"
                 params.append(chat_id)
 
-            if date_from or date_to:
-                ns = self._pragma_cache[db_path]['uses_nanoseconds']
-                apple_from = iso_to_apple(date_from, nanoseconds=ns) if date_from else None
-                apple_to_val = iso_to_apple(date_to, nanoseconds=ns) if date_to else None
-                if apple_from is not None:
-                    sql += " AND m.date >= ?"
-                    params.append(apple_from)
-                if apple_to_val is not None:
-                    sql += " AND m.date <= ?"
-                    params.append(apple_to_val)
+            date_sql, range_params = apple_date_range_sql("m.date", date_from, date_to)
+            if date_sql:
+                sql += " AND " + date_sql
+                params += range_params
 
             sql += f" ORDER BY m.date ASC LIMIT {int(limit)}"
 

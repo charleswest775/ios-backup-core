@@ -65,6 +65,40 @@ def iso_to_apple(iso_str: str, nanoseconds: bool = False) -> Optional[float]:
         return None
 
 
+def apple_date_range_sql(column: str, date_from: Optional[str] = None,
+                         date_to: Optional[str] = None) -> tuple[str, list]:
+    """A SQL condition keeping ``column``'s Apple dates between two ISO times
+    (inclusive), and its parameters: ``("", [])`` when neither end is given.
+
+    One sms.db can hold both kinds of date: seconds (iOS 10 and older) and
+    nanoseconds (iOS 11+); rows written before the switch can keep seconds.
+    apple_to_iso reads each row by its own size, so a filter must too: a
+    filter in one unit, picked from a sample row, drops every row in the other
+    unit (feedback#221: a 40,000-message chat saved as five empty PDFs). The
+    two kinds can't overlap, as NANOSECOND_THRESHOLD separates them, so the
+    condition asks for one range or the other.
+    """
+    if not date_from and not date_to:
+        return "", []
+    start = iso_to_apple(date_from) if date_from else None
+    end = iso_to_apple(date_to) if date_to else None
+    if start is None and end is None:
+        return "", []
+    sides = []
+    params: list = []
+    for unit_test, scale in ((f"{column} <= ?", 1), (f"{column} > ?", 1_000_000_000)):
+        terms = [unit_test]
+        params.append(NANOSECOND_THRESHOLD)
+        if start is not None:
+            terms.append(f"{column} >= ?")
+            params.append(start * scale)
+        if end is not None:
+            terms.append(f"{column} <= ?")
+            params.append(end * scale)
+        sides.append("(" + " AND ".join(terms) + ")")
+    return "(" + " OR ".join(sides) + ")", params
+
+
 def detect_timestamp_format(value) -> str:
     """Classify a raw timestamp value by magnitude.
 

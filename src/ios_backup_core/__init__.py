@@ -2,6 +2,7 @@
 
 from ios_backup_core.backup import BackupReader, BackupAccessor, LocalBackupAccessor
 from ios_backup_core.timestamps import (
+    apple_date_range_sql,
     apple_to_iso,
     iso_to_apple,
     detect_timestamp_format,
@@ -22,6 +23,7 @@ __all__ = [
     "BackupAccessor",
     "LocalBackupAccessor",
     # Timestamps
+    "apple_date_range_sql",
     "apple_to_iso",
     "iso_to_apple",
     "detect_timestamp_format",
