@@ -15,8 +15,11 @@ from html.parser import HTMLParser
 
 from ios_backup_core.db import connect_readonly, get_database
 from ios_backup_core.protobuf import (
+    WIRE_LEN,
     ProtobufError,
+    all_fields,
     extract_protobuf_strings,
+    field_int,
     field_text,
     parse_fields,
     sub_message,
@@ -101,7 +104,77 @@ def share_participants(blob, own_record_names=frozenset()) -> list:
     return found
 
 
-def note_text(proto: bytes):
+# A picture, drawing, scan, table or file in a note is one U+FFFC (the object
+# replacement character) in its text. The attribute run over it (field 5 of the
+# Note) carries the attachment's info in field 12: its identifier (1), the
+# ZIDENTIFIER of its ZICCLOUDSYNCINGOBJECT row, and its type UTI (2).
+_ATTACHMENT_CHAR = "\ufffc"
+_RUN_LENGTH, _RUN_ATTACHMENT = 1, 12
+_ATTACHMENT_ID, _ATTACHMENT_UTI = 1, 2
+
+# What stands in a note's text for each kind of attachment: by its type UTI,
+# then by the start of it. Anything else is an "[Attachment]".
+_ATTACHMENT_WORDS = {
+    "com.apple.notes.gallery": "[Scanned document]",
+    "com.apple.paper.doc.scan": "[Scanned document]",
+    "com.apple.notes.table": "[Table]",
+    "com.apple.paper": "[Drawing]",
+    "com.apple.drawing": "[Drawing]",
+    "com.apple.drawing.2": "[Drawing]",
+    "public.url": "[Link]",
+    "com.adobe.pdf": "[PDF]",
+    "public.vcard": "[Contact card]",
+    "com.compuserve.gif": "[Picture]",
+    "com.apple.quicktime-movie": "[Video]",
+    "public.mpeg-4": "[Video]",
+    "public.mpeg-4-audio": "[Audio recording]",
+    "com.apple.m4a-audio": "[Audio recording]",
+    "public.mp3": "[Audio recording]",
+}
+_ATTACHMENT_PREFIXES = (
+    ("public.jpeg", "[Picture]"), ("public.png", "[Picture]"), ("public.heic", "[Picture]"),
+    ("public.heif", "[Picture]"), ("public.tiff", "[Picture]"), ("public.image", "[Picture]"),
+    ("public.movie", "[Video]"), ("public.video", "[Video]"), ("public.audio", "[Audio recording]"),
+)
+# Hashtags, mentions and the like (iOS 15 and later) are attachments too, but
+# show text: the attachment row's ZALTTEXT, such as "#holiday".
+_INLINE_TEXT_UTI = "com.apple.notes.inlinetextattachment."
+
+
+def attachment_marker(uti, alt_text=None) -> str:
+    """The words that stand for an attachment in a note's text, by its type UTI.
+
+    An inline text attachment (a hashtag or mention) is its own text, or nothing
+    when that isn't known.
+    """
+    uti = uti if isinstance(uti, str) else ""
+    if uti.startswith(_INLINE_TEXT_UTI):
+        return alt_text or ""
+    if uti in _ATTACHMENT_WORDS:
+        return _ATTACHMENT_WORDS[uti]
+    for prefix, word in _ATTACHMENT_PREFIXES:
+        if uti.startswith(prefix):
+            return word
+    return "[Attachment]"
+
+
+def _attachments_by_offset(note) -> dict:
+    """{UTF-16 offset in the text: (identifier, UTI)} for each attribute run that is an attachment."""
+    found = {}
+    offset = 0
+    for raw in all_fields(note, 5, WIRE_LEN):
+        try:
+            run = parse_fields(raw)
+        except ProtobufError:
+            return found
+        info = sub_message(run, _RUN_ATTACHMENT)
+        if info is not None:
+            found[offset] = (field_text(info, _ATTACHMENT_ID), field_text(info, _ATTACHMENT_UTI))
+        offset += field_int(run, _RUN_LENGTH) or 0
+    return found
+
+
+def note_text(proto: bytes, alt_texts=None):
     """A note's text from its unzipped ZICNOTEDATA.ZDATA, or None when it can't be read.
 
     The text is field 2 of the Note (field 3) in the Document (field 2), as
@@ -109,13 +182,32 @@ def note_text(proto: bytes):
     the longest one finds the same text, except in a note whose text has fewer
     than three letters, such as one that's only a number: that search skips
     those as noise, and the note came back blank.
+
+    Each attachment's U+FFFC becomes words for it ("[Picture]", "[Drawing]"...,
+    see attachment_marker), so the text never shows a stray symbol where a
+    picture was. ``alt_texts`` is {attachment identifier: ZALTTEXT}, the text a
+    hashtag or mention shows.
     """
     try:
         document = sub_message(parse_fields(proto), 2)
     except ProtobufError:
         return None
     note = sub_message(document, 3) if document else None
-    return field_text(note, 2) if note else None
+    text = field_text(note, 2) if note else None
+    if not text or _ATTACHMENT_CHAR not in text:
+        return text
+    attachments = _attachments_by_offset(note)
+    alt_texts = alt_texts or {}
+    parts = []
+    offset = 0  # attribute runs count UTF-16 units
+    for ch in text:
+        if ch == _ATTACHMENT_CHAR:
+            identifier, uti = attachments.get(offset, (None, None))
+            parts.append(attachment_marker(uti, alt_texts.get(identifier)))
+        else:
+            parts.append(ch)
+        offset += 2 if ord(ch) > 0xFFFF else 1
+    return "".join(parts)
 
 
 class _HtmlText(HTMLParser):
@@ -329,6 +421,13 @@ class NoteExtractor:
                         "SELECT ZUSERRECORDNAME FROM ZICCLOUDSYNCINGOBJECT WHERE ZUSERRECORDNAME IS NOT NULL"
                     )
                 )
+            # The text a hashtag or mention in a note shows is on its attachment row
+            alt_texts = {}
+            if "ZALTTEXT" in columns and "ZIDENTIFIER" in columns:
+                alt_texts = dict(conn.execute(
+                    "SELECT ZIDENTIFIER, ZALTTEXT FROM ZICCLOUDSYNCINGOBJECT"
+                    " WHERE ZALTTEXT IS NOT NULL AND ZIDENTIFIER IS NOT NULL"
+                ).fetchall())
             rows = conn.execute(f"""
                 SELECT
                     n.Z_PK,
@@ -355,7 +454,7 @@ class NoteExtractor:
                     if idx != -1:
                         try:
                             decompressed = gzip.decompress(data[idx:])
-                            text = note_text(decompressed)
+                            text = note_text(decompressed, alt_texts)
                             if text is None:
                                 pb_strings = extract_protobuf_strings(decompressed)
                                 text = max(pb_strings, key=len) if pb_strings else ""
