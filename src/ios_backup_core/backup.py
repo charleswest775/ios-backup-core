@@ -120,6 +120,8 @@ class LocalBackupAccessor:
         self._manifest_conn: Optional[sqlite3.Connection] = None
         self._temp_dir = tempfile.mkdtemp(prefix="iosbackup_")
         self._file_cache: dict[str, Optional[str]] = {}
+        # The last reason list_files() came back empty, said once on stderr until it changes.
+        self._list_files_problem: Optional[str] = None
 
     # -- Protocol properties -------------------------------------------------
 
@@ -264,6 +266,7 @@ class LocalBackupAccessor:
         try:
             manifest = self._get_manifest_db()
             if not manifest:
+                self._say_list_files_problem(f"no Manifest.db or Manifest.mbdb in {self._backup_dir}")
                 return []
             conn = connect_readonly(manifest, self)
             query = "SELECT fileID, domain, relativePath FROM Files WHERE 1=1"
@@ -281,9 +284,22 @@ class LocalBackupAccessor:
                 for row in cursor.fetchall()
             ]
             conn.close()
+            self._list_files_problem = None
             return results
-        except Exception:
+        except Exception as e:
+            self._say_list_files_problem(f"manifest query failed: {type(e).__name__}: {e}")
             return []
+
+    def _say_list_files_problem(self, problem: str) -> None:
+        """Say on stderr why list_files() found nothing, once until the reason changes.
+
+        Callers read an empty list as "not in this backup", so without this a
+        backup whose folder went away (a drive unplugged) left no trace of why
+        every list came back empty. A screen asks many times, hence once.
+        """
+        if problem != self._list_files_problem:
+            self._list_files_problem = problem
+            print(f"[backup.list_files] {problem}", file=sys.stderr, flush=True)
 
     def check_manifest(self) -> None:
         """Read the backup's list of files now, so a damaged one fails at open, not on first use.
