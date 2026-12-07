@@ -10,8 +10,10 @@ Changes:
   - APPLE_EPOCH_OFFSET imported from ios_backup_core.timestamps
 """
 
+import os
 import plistlib
 import sqlite3
+import sys
 import unicodedata
 from datetime import datetime, timezone
 from typing import Optional
@@ -30,6 +32,33 @@ _CALL_TYPE_FACETIME_AUDIO = 16
 _LEGACY_FLAG_OUTGOING = 1
 _LEGACY_FLAG_FACETIME = 16
 _LEGACY_FACETIME_PROVIDER = "legacy.facetime"
+
+# What the app is told, in words for people (never SQLite's own message).
+REQUIRES_ENCRYPTION = (
+    "Call history not found. Apple requires backups to be encrypted to include "
+    "call logs. Please enable 'Encrypt local backup' in iTunes/Finder."
+)
+UNREADABLE = (
+    "Call history is in this backup but could not be read. "
+    "The backup may be incomplete or damaged."
+)
+
+_SQLITE_HEADER = b"SQLite format 3\x00"
+
+
+def _log(message: str) -> None:
+    print(f"[calls] {message}", file=sys.stderr, flush=True)
+
+
+def _describe_file(path: str) -> str:
+    """A file's size and whether it starts like a SQLite database, for the log (never its content)."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(len(_SQLITE_HEADER))
+        size = os.path.getsize(path)
+    except OSError as e:
+        return f"can't be opened: {e.strerror or e}"
+    return f"{size} bytes, {'a SQLite header' if head == _SQLITE_HEADER else 'no SQLite header'}"
 
 
 def _clean_text(value) -> str:
@@ -119,38 +148,45 @@ class CallExtractor:
         return candidates
 
     def _read_db(self, db_path: str, seen_ids: set, backup=None) -> list:
-        """Read all call records from a single DB, skipping IDs already seen."""
+        """Read all call records from a single DB, skipping IDs already seen.
+
+        Raises sqlite3.Error when the file can't be read as a database (an
+        unencrypted iOS 27 backup can hold the file with content that isn't
+        one), has no tables at all (an empty file), or its call table can't be
+        read. A database with other tables but no call table holds no calls.
+        """
         rows_out = []
         conn = connect_readonly(db_path, backup)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA cache_size = -10000")
-        conn.execute("PRAGMA temp_store = MEMORY")
-        cursor = conn.cursor()
         try:
-            cursor.execute("PRAGMA table_info(ZCALLRECORD)")
-            columns = [info[1] for info in cursor.fetchall()]
-            # iOS 8 and 9 have no ZSERVICE_PROVIDER; ZCALLTYPE 8 or 16 marks a FaceTime call.
-            service_col = (
-                "ZSERVICE_PROVIDER" if "ZSERVICE_PROVIDER" in columns
-                else f"CASE WHEN ZCALLTYPE IN ({_CALL_TYPE_FACETIME_VIDEO}, {_CALL_TYPE_FACETIME_AUDIO}) "
-                     "THEN 'com.apple.FaceTime' END"
-            )
-            video_col = "ZIS_VIDEO" if "ZIS_VIDEO" in columns else "NULL"
-            name_col = "ZNAME" if "ZNAME" in columns else "NULL"
-            rows = cursor.execute(f"""
-                SELECT Z_PK, ZADDRESS AS address, {name_col} AS name,
-                       ZDATE AS date, ZDURATION AS duration,
-                       ZCALLTYPE AS call_type, ZORIGINATED AS originated,
-                       ZANSWERED AS answered,
-                       {service_col} AS service_provider,
-                       {video_col} AS is_video
-                FROM ZCALLRECORD ORDER BY ZDATE DESC
-            """).fetchall()
-        except sqlite3.Error:
-            # call_history.db, before iOS 8: its dates are Unix seconds, not
-            # Apple's, and it doesn't say whether a call was answered (``read``
-            # is whether a missed call was seen), so that comes from duration.
-            try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA cache_size = -10000")
+            conn.execute("PRAGMA temp_store = MEMORY")
+            cursor = conn.cursor()
+            tables = {r[0] for r in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "ZCALLRECORD" in tables:
+                cursor.execute("PRAGMA table_info(ZCALLRECORD)")
+                columns = [info[1] for info in cursor.fetchall()]
+                # iOS 8 and 9 have no ZSERVICE_PROVIDER; ZCALLTYPE 8 or 16 marks a FaceTime call.
+                service_col = (
+                    "ZSERVICE_PROVIDER" if "ZSERVICE_PROVIDER" in columns
+                    else f"CASE WHEN ZCALLTYPE IN ({_CALL_TYPE_FACETIME_VIDEO}, {_CALL_TYPE_FACETIME_AUDIO}) "
+                         "THEN 'com.apple.FaceTime' END"
+                )
+                video_col = "ZIS_VIDEO" if "ZIS_VIDEO" in columns else "NULL"
+                name_col = "ZNAME" if "ZNAME" in columns else "NULL"
+                rows = cursor.execute(f"""
+                    SELECT Z_PK, ZADDRESS AS address, {name_col} AS name,
+                           ZDATE AS date, ZDURATION AS duration,
+                           ZCALLTYPE AS call_type, ZORIGINATED AS originated,
+                           ZANSWERED AS answered,
+                           {service_col} AS service_provider,
+                           {video_col} AS is_video
+                    FROM ZCALLRECORD ORDER BY ZDATE DESC
+                """).fetchall()
+            elif "call" in tables:
+                # call_history.db, before iOS 8: its dates are Unix seconds, not
+                # Apple's, and it doesn't say whether a call was answered (``read``
+                # is whether a missed call was seen), so that comes from duration.
                 cursor.execute("PRAGMA table_info(call)")
                 columns = [info[1] for info in cursor.fetchall()]
                 name_col = "name" if "name" in columns else "NULL"
@@ -164,10 +200,13 @@ class CallExtractor:
                            NULL AS is_video
                     FROM call ORDER BY date DESC
                 """).fetchall()
-            except sqlite3.Error:
-                conn.close()
+            elif not tables:
+                # No tables at all, as an empty file opens: never a call history store.
+                raise sqlite3.DatabaseError("no tables")
+            else:
                 return rows_out
-        conn.close()
+        finally:
+            conn.close()
 
         for row in rows:
             pk = row["Z_PK"]
@@ -240,18 +279,26 @@ class CallExtractor:
         - ``"no_records"``: the call history database exists but holds no calls.
 
         A call history database that is listed in the backup but can't be read
-        is an ``error``, with no ``empty_reason``.
+        (not in the backup's folder, or not a database) is, in an unencrypted
+        backup, ``"requires_encryption"`` too: an unencrypted iOS 27 backup
+        can list the file and hold content that isn't a database, and an
+        encrypted backup is the way to the calls either way. In an encrypted
+        backup it is an ``error`` in plain words (never SQLite's own message),
+        with no ``empty_reason``.
         """
         db_paths = self._find_db_paths(backup)
+        encrypted = bool(getattr(backup, "encrypted", False))
 
         all_rows = []
         seen_ids: set = set()
-        errors = []
+        unreadable = False
         for db_path in db_paths:
             try:
                 all_rows.extend(self._read_db(db_path, seen_ids, backup))
             except Exception as e:
-                errors.append(str(e))
+                unreadable = True
+                _log(f"could not read call history ({_describe_file(db_path)}, "
+                     f"{'encrypted' if encrypted else 'unencrypted'} backup): {type(e).__name__}: {e}")
 
         call_records = []
         call_fingerprints: set = set()
@@ -329,23 +376,18 @@ class CallExtractor:
 
         if not call_records:
             empty = {"calls": [], "total": 0, "offset": offset, "limit": limit}
-            if errors:
-                empty["error"] = errors[0]
+            # Listed but not readable: content that isn't a database, or a file
+            # the backup's folder doesn't have.
+            listed_unreadable = unreadable or (not db_paths and self._db_listed(backup))
+            if not encrypted and (listed_unreadable or not db_paths):
+                empty["empty_reason"] = "requires_encryption"
+                empty["error"] = REQUIRES_ENCRYPTION
+            elif listed_unreadable:
+                empty["error"] = UNREADABLE
             elif db_paths:
                 empty["empty_reason"] = "no_records"
-            elif self._db_listed(backup):
-                empty["error"] = (
-                    "Call history is in this backup but could not be read. "
-                    "The backup may be incomplete or damaged."
-                )
-            elif backup.encrypted:
-                empty["empty_reason"] = "not_in_backup"
             else:
-                empty["empty_reason"] = "requires_encryption"
-                empty["error"] = (
-                    "Call history not found. Apple requires backups to be encrypted to include "
-                    "call logs. Please enable 'Encrypt local backup' in iTunes/Finder."
-                )
+                empty["empty_reason"] = "not_in_backup"
             return empty
 
         call_records.sort(key=lambda r: r["_unix_ts"] or 0, reverse=True)

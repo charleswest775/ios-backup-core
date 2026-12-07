@@ -49,12 +49,23 @@ Audio
 -----
 A recording's file is ``basename(ZPATH)`` in the database's folder (older rows
 can hold a full device path; ZPATH can be NULL), else the file named
-``YYYYMMDD HHMMSS-<first 8 of ZUNIQUEID>.<m4a|qta|qt>``. Presence comes from
-the manifest alone: listing never opens an audio file, which in an encrypted
-backup would mean decrypting every recording. A recording whose audio isn't
-in the backup says why: ``"in_icloud_only"`` when ZFLAGS has 0x2, else
-``"not_in_backup"``. Transcripts (iOS 18+) live inside the audio file, not
-the database, and are read one at a time by get_transcript.
+``YYYYMMDD HHMMSS-<first 8 of ZUNIQUEID>.<m4a|qta|qt>``. When the database's
+folder has neither, or that copy can't be had from the backup, the same file
+name is looked for in the other places Voice Memos has kept recordings: a
+folder named ``Recordings`` in a Voice Memos domain, or ``Media/Recordings``
+in MediaDomain (before iOS 17; a phone restored from an older one, or moved
+to the app group, can have a recording's file left there). That is one more
+manifest query for a whole listing or save, never one per recording.
+
+Presence comes from the manifest alone: listing never opens an audio file,
+which in an encrypted backup would mean decrypting every recording. A
+recording whose audio isn't in the backup says why: ``"in_icloud_only"`` when
+ZFLAGS has 0x2, else ``"not_in_backup"``. A file the manifest lists can still
+fail to come out when it is fetched (VoiceMemoAudio.fetch): then the reason is
+``"missing_from_folder"`` (the backup's folder doesn't have it) or
+``"unreadable"`` (it's there but couldn't be read or decrypted). Transcripts
+(iOS 18+) live inside the audio file, not the database, and are read one at a
+time by get_transcript.
 
 None of this has been checked against a backup with recordings newer than
 iOS 13 yet; the corpus backups we hold have none. Columns are checked with
@@ -69,7 +80,8 @@ import re
 import sqlite3
 import sys
 import traceback
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from typing import NamedTuple
 
 from ios_backup_core import mp4
 from ios_backup_core.db import connect_readonly, get_database
@@ -85,6 +97,11 @@ LEGACY_DB = "Recordings.db"
 _TABLES = {CLOUD_DB: "ZCLOUDRECORDING", LEGACY_DB: "ZRECORDING"}
 
 AUDIO_EXTENSIONS = (".m4a", ".qta", ".qt")
+
+# Where else a recording's file can be: directly in a folder of this name, in a
+# domain with this in its name or in MediaDomain (Media/Recordings).
+_RECORDINGS_FOLDER = "recordings"
+_VOICE_MEMOS_DOMAIN_MARK = "voicememos"
 
 # ZFLAGS
 _NEEDS_DOWNLOAD = 0x2
@@ -217,37 +234,52 @@ class _Source:
         return f"{self.folder}/{file_name}" if self.folder else file_name
 
 
-class _Audio:
-    """The audio files in a database's folder, from the manifest (none are opened)."""
+class _File(NamedTuple):
+    """An audio file the manifest lists (never opened to list it)."""
 
-    def __init__(self, names: Iterable[str]):
-        self.names = set(names)
+    domain: str
+    path: str
+    hash: str
+
+    @property
+    def name(self) -> str:
+        return posixpath.basename(self.path)
+
+
+class _Audio:
+    """Audio files from the manifest, found by a recording's file name or its unique id."""
+
+    def __init__(self, files: Iterable[_File]):
+        self.exact = {}
         self.folded = {}
         self.by_id = {}
         order = {ext.lstrip("."): i for i, ext in enumerate(AUDIO_EXTENSIONS)}
-        for name in sorted(self.names):
-            self.folded.setdefault(name.casefold(), name)
-            match = _STANDARD_NAME.match(name)
+        for file in sorted(set(files), key=lambda f: (f.name, f.domain, f.path)):
+            self.exact.setdefault(file.name, []).append(file)
+            self.folded.setdefault(file.name.casefold(), []).append(file)
+            match = _STANDARD_NAME.match(file.name)
             if match:
-                key = match.group(1).lower()
-                current = self.by_id.get(key)
                 rank = order.get(match.group(2).lower(), len(order))
-                if current is None or rank < current[0]:
-                    self.by_id[key] = (rank, name)
+                self.by_id.setdefault(match.group(1).lower(), []).append((rank, file))
+        for found in self.by_id.values():
+            found.sort(key=lambda pair: pair[0])
 
-    def find(self, path_name: str | None, unique_id: str | None) -> str | None:
-        """The file for a recording: its ZPATH's name, else its standard name; None when absent."""
-        if path_name:
-            if path_name in self.names:
-                return path_name
-            folded = self.folded.get(path_name.casefold())
-            if folded:
-                return folded
-        if unique_id and len(unique_id) >= 8:
-            found = self.by_id.get(unique_id[:8].lower())
-            if found:
-                return found[1]
-        return None
+    def named(self, name: str | None) -> list:
+        """The files with this name, the exact spelling first, then in another case."""
+        if not name:
+            return []
+        exact = self.exact.get(name, [])
+        return exact + [f for f in self.folded.get(name.casefold(), []) if f not in exact]
+
+    def standard(self, unique_id: str | None) -> list:
+        """The files with a recording's standard name (its unique id's first 8), .m4a first."""
+        if not unique_id or len(unique_id) < 8:
+            return []
+        return [file for _rank, file in self.by_id.get(unique_id[:8].lower(), [])]
+
+    def find(self, path_name: str | None, unique_id: str | None) -> list:
+        """A recording's files: those named as its ZPATH, else those with its standard name."""
+        return self.named(path_name) or self.standard(unique_id)
 
 
 class VoiceMemoExtractor:
@@ -378,24 +410,50 @@ class VoiceMemoExtractor:
             entries = backup.list_files(domain=source.domain, path_like=f"{prefix}%") or []
         except Exception:
             entries = []
-        names = []
+        files = []
         for entry in entries:
             path = entry.get("path") or ""
             if not path.startswith(prefix) or ".composition/" in path:
                 continue
             name = path[len(prefix):]
             if name and "/" not in name and name.lower().endswith(AUDIO_EXTENSIONS):
-                names.append(name)
-        return _Audio(names)
+                files.append(_File(source.domain, path, entry.get("hash") or ""))
+        return _Audio(files)
+
+    @staticmethod
+    def _elsewhere(backup, source: _Source) -> _Audio:
+        """Audio files in the other places Voice Memos has kept recordings, from one manifest query.
+
+        Directly in a folder named Recordings, in a Voice Memos domain or in
+        MediaDomain; not the database's own folder, and never inside an
+        edited recording's .composition folder.
+        """
+        try:
+            entries = backup.list_files(path_like=f"%{_RECORDINGS_FOLDER}/%") or []
+        except Exception as e:
+            _log(f"could not look for recordings elsewhere: {type(e).__name__}: {e}")
+            entries = []
+        files = []
+        for entry in entries:
+            domain, path = entry.get("domain") or "", entry.get("path") or ""
+            if _VOICE_MEMOS_DOMAIN_MARK not in domain.lower() and domain != MEDIA_DOMAIN:
+                continue
+            folder, name = posixpath.split(path)
+            if (".composition/" in path or posixpath.basename(folder).casefold() != _RECORDINGS_FOLDER
+                    or not name.lower().endswith(AUDIO_EXTENSIONS)
+                    or (domain == source.domain and folder == source.folder)):
+                continue
+            files.append(_File(domain, path, entry.get("hash") or ""))
+        return _Audio(files)
 
     # ------------------------------------------------------------------
     # Records
     # ------------------------------------------------------------------
 
-    def _memos(self, backup, loaded) -> tuple:
-        """(records newest first, folders in the phone's order)."""
+    def _memos(self, backup, loaded) -> "_Listing":
+        """The records newest first, the folders in the phone's order, and each recording's files."""
         source, rows, folder_rows, columns = loaded
-        audio = self._audio(backup, source)
+        listing = _Listing(backup, source, self._audio(backup, source), lambda: self._elsewhere(backup, source))
         has_flags = "ZFLAGS" in columns
         has_shared = "ZSHAREDFLAGS" in columns
 
@@ -419,9 +477,10 @@ class VoiceMemoExtractor:
             local = _float(row["ZLOCALDURATION"])
             duration = local if local is not None and local > 0 else _float(row["ZDURATION"])
             path_name = _basename(_text(row["ZPATH"]))
-            found = audio.find(path_name, unique_id)
-            file_name = found or path_name
-            if found:
+            needs_download = bool((_int(flags) or 0) & _NEEDS_DOWNLOAD)
+            files = listing.locate(path_name, unique_id, look_elsewhere=not needs_download)
+            file_name = files[0].name if files else path_name
+            if files:
                 missing = None
             elif _int(flags) is not None and _int(flags) & _NEEDS_DOWNLOAD:
                 missing = "in_icloud_only"
@@ -450,10 +509,11 @@ class VoiceMemoExtractor:
                 "has_transcript": _bits(flags, _HAS_TRANSCRIPT, has_flags),
                 "file_name": file_name,
                 "format": _format(file_name),
-                "audio_available": found is not None,
+                "audio_available": bool(files),
                 "audio_missing_reason": missing,
                 "source": source.name,
             }
+            listing.add(memo, files)
             if folder and not deleted:
                 folder["count"] += 1
             seconds = _seconds(row["ZDATE"]) if date else None
@@ -464,7 +524,9 @@ class VoiceMemoExtractor:
             item[1]["rank"] is None, item[1]["rank"] or 0,
             item[1]["name"] is None, (item[1]["name"] or "").casefold(), item[0] or 0,
         ))
-        return [memo for _key, memo in keyed], [folder for _pk, folder in ordered_folders]
+        listing.memos = [memo for _key, memo in keyed]
+        listing.folders = [folder for _pk, folder in ordered_folders]
+        return listing
 
     # ------------------------------------------------------------------
     # Public API
@@ -492,18 +554,28 @@ class VoiceMemoExtractor:
 
         No audio file is opened: ``audio_available`` comes from the manifest.
         """
+        return self.audio(backup).result
+
+    def audio(self, backup) -> "VoiceMemoAudio":
+        """Read the recordings once, to list them and fetch many recordings' audio.
+
+        Its ``result`` is what list_voice_memos returns; ``fetch(memo_id)``
+        gets one recording's audio file and says why when it can't. A save of
+        every recording asks the manifest at most twice in all, never once
+        per recording.
+        """
         loaded, early = self._load(backup)
         if early is not None:
-            return early
+            return VoiceMemoAudio(early)
         try:
-            memos, folders = self._memos(backup, loaded)
+            listing = self._memos(backup, loaded)
         except Exception as e:
             _log(f"could not list recordings: {type(e).__name__}: {e}")
             traceback.print_exc()
-            return {"voice_memos": [], "error": f"{_NOT_READABLE} ({e})"}
-        if not memos:
-            return {"voice_memos": [], "empty_reason": "no_records"}
-        return {"voice_memos": memos, "folders": folders}
+            return VoiceMemoAudio({"voice_memos": [], "error": f"{_NOT_READABLE} ({e})"})
+        if not listing.memos:
+            return VoiceMemoAudio({"voice_memos": [], "empty_reason": "no_records"})
+        return VoiceMemoAudio({"voice_memos": listing.memos, "folders": listing.folders}, listing)
 
     def get_audio_path(self, backup, memo_id) -> str | None:
         """Return the local path to a recording's audio file, or None.
@@ -513,25 +585,14 @@ class VoiceMemoExtractor:
         None, so an id can never point outside the recordings folder. In an
         unencrypted backup the path is the file inside the backup, stored
         under its hash with no extension; ``file_name`` in the record has the
-        real name.
+        real name. For many recordings, or to know why one has none, use
+        ``audio(backup).fetch``.
         """
         wanted = _memo_id(memo_id)
         if wanted is None:
             return None
         try:
-            loaded, early = self._load(backup)
-            if early is not None:
-                return None
-            memos, _folders = self._memos(backup, loaded)
-            memo = next((m for m in memos if m["id"] == wanted), None)
-            # Only a file the manifest lists can be extracted; asking for any
-            # other would just log a failed extraction in an encrypted backup.
-            if memo is None or not memo["audio_available"]:
-                return None
-            source = loaded[0]
-            path = backup.get_file(source.relative(memo["file_name"]), domain=source.domain)
-            if path and os.path.exists(path):
-                return path
+            return self.audio(backup).fetch(wanted)[0]
         except Exception as e:
             _log(f"could not find the audio of recording {wanted}: {type(e).__name__}: {e}")
         return None
@@ -550,6 +611,130 @@ class VoiceMemoExtractor:
             return mp4.read_transcript(path) if path else None
         except Exception:
             return None
+
+
+class _Listing:
+    """One reading of the recordings: their records, and each one's audio files in the order to try them."""
+
+    def __init__(self, backup, source: _Source, here: _Audio, elsewhere):
+        self.backup, self.source = backup, source
+        self.here = here
+        self._read_elsewhere = elsewhere
+        self._elsewhere = None
+        self.memos: list = []
+        self.folders: list = []
+        self._found = {}  # id -> the files found while listing
+
+    def elsewhere(self) -> _Audio:
+        """The other places' audio files, asked of the manifest the first time they're needed."""
+        if self._elsewhere is None:
+            self._elsewhere = self._read_elsewhere()
+        return self._elsewhere
+
+    def locate(self, path_name, unique_id, look_elsewhere: bool = True) -> list:
+        """A recording's files in the database's folder; else (one manifest query for every
+        recording) the same name in the other places. All carry one file name.
+
+        ``look_elsewhere`` is False for a recording the phone itself kept in
+        iCloud only (ZFLAGS 0x2): it has no file anywhere, and a library of
+        those alone shouldn't cost the extra query.
+        """
+        files = self.here.find(path_name, unique_id)
+        if not files and look_elsewhere and (path_name or (unique_id and len(unique_id) >= 8)):
+            files = self.elsewhere().find(path_name, unique_id)
+        return _same_name(files)
+
+    def add(self, memo: dict, files: list) -> None:
+        if memo["id"] is not None:
+            self._found.setdefault(memo["id"], files)
+
+    def files(self, memo_id) -> Iterator[_File]:
+        """The files to try for a recording: those found while listing, then the same name elsewhere."""
+        found = self._found.get(memo_id, [])
+        yield from found
+        if not found:
+            return
+        name = found[0].name
+        for file in _same_name(self.elsewhere().named(name)):
+            if file not in found:
+                yield file
+
+
+def _same_name(files: list) -> list:
+    """The files that carry the first one's name (in any case): one recording's copies."""
+    if not files:
+        return []
+    name = files[0].name.casefold()
+    return [f for f in files if f.name.casefold() == name]
+
+
+class VoiceMemoAudio:
+    """The recordings, read once, and a way to get each one's audio file (VoiceMemoExtractor.audio).
+
+    ``result`` is what list_voice_memos returns. ``fetch`` decrypts or finds
+    one recording's file. The manifest is asked about the other places
+    recordings can be at most once, the first time a recording needs it.
+    """
+
+    def __init__(self, result: dict, listing: _Listing | None = None):
+        self.result = result
+        self._listing = listing
+        self._memos = {m["id"]: m for m in result.get("voice_memos") or [] if m.get("id") is not None}
+
+    def memo(self, memo_id) -> dict | None:
+        wanted = _memo_id(memo_id)
+        return self._memos.get(wanted) if wanted is not None else None
+
+    def fetch(self, memo_id) -> tuple:
+        """``(path, None)``, or ``(None, why)`` when the recording's audio can't be had.
+
+        Why: ``"not_found"`` (no such recording), ``"in_icloud_only"`` or
+        ``"not_in_backup"`` (as listed: the manifest has no file for it),
+        ``"missing_from_folder"`` (the manifest lists its file, but the
+        backup's folder doesn't have it) or ``"unreadable"`` (the file is there
+        but couldn't be read or decrypted). Each copy of the file the manifest
+        lists is tried, the database's folder first.
+        """
+        memo = self.memo(memo_id)
+        if memo is None or self._listing is None:
+            return None, "not_found"
+        if not memo.get("audio_available"):
+            return None, memo.get("audio_missing_reason") or "not_in_backup"
+        backup = self._listing.backup
+        in_folder = False
+        for file in self._listing.files(memo["id"]):
+            try:
+                path = backup.get_file(file.path, domain=file.domain)
+            except Exception as e:
+                _log(f"recording {memo['id']}: fetching its audio failed: {type(e).__name__}: {e}")
+                path = None
+            if path and os.path.exists(path):
+                return path, None
+            there = _in_backup_folder(backup, file.hash)
+            in_folder = in_folder or there
+            _log(f"recording {memo['id']}: its audio in {file.domain}, {posixpath.dirname(file.path) or '.'} "
+                 f"couldn't be had from the backup ({'the file is in its folder' if there else 'not in its folder'})")
+        return None, "unreadable" if in_folder else "missing_from_folder"
+
+    def path(self, memo_id) -> str | None:
+        return self.fetch(memo_id)[0]
+
+    def transcript(self, memo_id, path: str | None = None) -> dict | None:
+        """The transcript in a recording's audio file (``path`` when it's already fetched), or None."""
+        try:
+            path = path or self.path(memo_id)
+            return mp4.read_transcript(path) if path else None
+        except Exception:
+            return None
+
+
+def _in_backup_folder(backup, file_hash: str) -> bool:
+    """Whether the backup's folder has the file stored under ``file_hash``; True when that can't be told."""
+    folder = getattr(backup, "backup_dir", None)
+    if not folder or not file_hash:
+        return True
+    return any(os.path.isfile(os.path.join(folder, *parts))
+               for parts in ((file_hash[:2], file_hash), (file_hash,)))
 
 
 def _memo_id(memo_id) -> int | None:
