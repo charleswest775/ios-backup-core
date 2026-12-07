@@ -236,8 +236,15 @@ class LocalBackupAccessor:
         self,
         domain: Optional[str] = None,
         path_like: Optional[str] = None,
+        domain_like: Optional[str] = None,
     ) -> list[dict]:
-        """List files in the backup matching optional filters."""
+        """List files in the backup matching optional filters.
+
+        ``domain_like`` is an SQL LIKE pattern for the domain ("%net.whatsapp.%"),
+        for reading every domain of one app in a single query. It isn't part of
+        the BackupAccessor protocol: callers fall back to one ``domain`` at a time
+        for an accessor that doesn't take it.
+        """
         if self._encrypted and self._decrypted_backup:
             try:
                 query = "SELECT fileID, domain, relativePath FROM Files WHERE flags=1"
@@ -245,6 +252,9 @@ class LocalBackupAccessor:
                 if domain:
                     query += " AND domain = ?"
                     params.append(domain)
+                if domain_like:
+                    query += " AND domain LIKE ?"
+                    params.append(domain_like)
                 if path_like:
                     query += " AND relativePath LIKE ?"
                     params.append(path_like)
@@ -271,6 +281,9 @@ class LocalBackupAccessor:
             if domain:
                 query += " AND domain = ?"
                 params.append(domain)
+            if domain_like:
+                query += " AND domain LIKE ?"
+                params.append(domain_like)
             if path_like:
                 query += " AND relativePath LIKE ?"
                 params.append(path_like)
