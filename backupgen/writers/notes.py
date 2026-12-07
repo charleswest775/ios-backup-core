@@ -95,8 +95,34 @@ def _position(replica: int, clock: int) -> bytes:
     return _int_field(1, replica) + _int_field(2, clock)
 
 
-def note_data(lines: list[tuple[str, int | None, bool | None]], edited: datetime, rng: random.Random) -> bytes:
+ATTACHMENT = "\ufffc"  # U+FFFC, where a picture, drawing, scan or other attachment sits in a note's text
+
+
+def _segments(text: str) -> list[str]:
+    """A line split so each U+FFFC is a piece of its own: an attachment gets its own run."""
+    pieces, current = [], ""
+    for ch in text:
+        if ch == ATTACHMENT:
+            if current:
+                pieces.append(current)
+            pieces.append(ch)
+            current = ""
+        else:
+            current += ch
+    if current:
+        pieces.append(current)
+    return pieces
+
+
+def note_data(lines: list[tuple[str, int | None, bool | None]], edited: datetime, rng: random.Random,
+              attachments: tuple[tuple[str, str], ...] = ()) -> bytes:
+    """The gzipped note protobuf. ``attachments`` is (identifier, type UTI) for each U+FFFC in
+    the text, in order: Notes keeps an attachment as a U+FFFC whose attribute run carries its
+    attachment info (field 12: the attachment's identifier, 1, and its type UTI, 2)."""
     text = "\n".join(t for t, _, _ in lines)
+    if text.count(ATTACHMENT) != len(attachments):
+        raise ValueError(f"{text.count(ATTACHMENT)} attachment characters but {len(attachments)} attachments")
+    pending = list(attachments)
     length = len(text.encode("utf-16-le")) // 2
     # One replica typed the whole text: a start marker, the inserted run, an end marker.
     edits = (
@@ -110,16 +136,19 @@ def note_data(lines: list[tuple[str, int | None, bool | None]], edited: datetime
     stamp = int(edited.timestamp())
     runs = b""
     for i, (line, style, checked) in enumerate(lines):
-        run_length = len((line + ("\n" if i < len(lines) - 1 else "")).encode("utf-16-le")) // 2
-        if not run_length:
-            continue
         paragraph = b""
         if style is not None:
             paragraph = _int_field(1, style)
             if style == _CHECKLIST:
                 paragraph += _bytes_field(5, _bytes_field(1, rng.randbytes(16)) + _int_field(2, int(bool(checked))))
-        runs += _bytes_field(5, _int_field(1, run_length) + (_bytes_field(2, paragraph) if paragraph else b"")
-                             + _int_field(13, stamp))
+        for piece in _segments(line + ("\n" if i < len(lines) - 1 else "")):
+            run_length = len(piece.encode("utf-16-le")) // 2
+            info = b""
+            if piece == ATTACHMENT:
+                identifier, uti = pending.pop(0)
+                info = _bytes_field(12, _bytes_field(1, identifier.encode()) + _bytes_field(2, uti.encode()))
+            runs += _bytes_field(5, _int_field(1, run_length) + (_bytes_field(2, paragraph) if paragraph else b"")
+                                 + info + _int_field(13, stamp))
     note = _bytes_field(2, text.encode("utf-8")) + edits + version + runs
     document = _int_field(1, 0) + _int_field(2, 0) + _bytes_field(3, note)
     return gzip.compress(_int_field(1, 0) + _bytes_field(2, document), mtime=0)
