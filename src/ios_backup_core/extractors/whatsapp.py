@@ -25,13 +25,23 @@ The things that are easy to get wrong:
   ZMETADATA.
 - ZWACHATSESSION.ZMESSAGECOUNTER is the next ZSORT, not a count.
 - A message deleted "for me" leaves no row, only a gap in ZSORT.
+- ZWAMEDIAITEM.ZMEDIALOCALPATH is relative to the shared container's Message/
+  folder ("Media/<chat JID>/<x>/<y>/<uuid>.jpg" is at "Message/Media/..."), in
+  the test backups. A file that isn't at that exact path is looked for under the
+  other forms a path takes (a "Message/" prefix or none, a full path on the
+  iPhone, the container's own Media/ folder, the app's Library/), then by its
+  trailing path and file name, in every WhatsApp domain of the backup (see
+  _MediaFiles). The file list behind that is read once per open backup.
+- ZPARTNERNAME and the other name columns can hold encoded bytes ("+QAC=")
+  instead of a name. Those are never shown (_name).
 
 Methods return plain dicts shaped like MessageExtractor's, with extra keys for
 what WhatsApp has and Messages doesn't (quotes, reactions, calls, locations).
 Ids are ChatStorage primary keys (Z_PK): chat_id, message_id and attachment_id
 overlap with sms.db's ROWIDs, so a caller showing both must keep them apart.
-Attachment filenames are backup-relative paths in SHARED_DOMAIN, not sms.db's
-~/Library/SMS paths.
+Attachment filenames are backup-relative paths in the attachment's ``domain``
+(SHARED_DOMAIN nearly always; media_domain says which for any path given out),
+not sms.db's ~/Library/SMS paths.
 """
 
 import base64
@@ -45,8 +55,10 @@ import re
 import sqlite3
 import sys
 import traceback
+import unicodedata
 import weakref
 from datetime import datetime, timezone
+from urllib.parse import unquote
 
 from ios_backup_core.contacts import resolve_contact
 from ios_backup_core.db import connect_readonly, get_database
@@ -62,6 +74,13 @@ from ios_backup_core.protobuf import (
 from ios_backup_core.timestamps import apple_to_iso, iso_to_apple
 
 SHARED_DOMAIN = "AppDomainGroup-group.net.whatsapp.WhatsApp.shared"
+PRIVATE_DOMAIN = "AppDomainGroup-group.net.whatsapp.WhatsApp.private"
+APP_DOMAIN = "AppDomain-net.whatsapp.WhatsApp"
+# Where a media file is looked for, in this order; then any other domain of
+# WhatsApp's own (its extensions'), never WhatsApp Business (net.whatsapp.WhatsAppSMB).
+MEDIA_DOMAINS = (SHARED_DOMAIN, PRIVATE_DOMAIN, APP_DOMAIN)
+_DOMAINS_LIKE = "%net.whatsapp.WhatsApp%"
+_OWN_DOMAIN = re.compile(r"net\.whatsapp\.WhatsApp(\.|$)", re.IGNORECASE)
 CHAT_DB = "ChatStorage.sqlite"
 CONTACTS_DB = "ContactsV2.sqlite"
 LID_DB = "LID.sqlite"
@@ -236,26 +255,216 @@ def _clean_name(value) -> str:
     return "".join(c for c in value if c.isprintable() or c == "‍").strip()
 
 
+_BASE64_TEXT = re.compile(r"^[A-Za-z0-9+/_-]+={0,2}$")
+
+
+def _is_base64_protobuf(value: str) -> bool:
+    """True for base64 of a protobuf message (what ZPUSHNAME holds from WhatsApp 2.23 on)."""
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    # The first tag must be a small field number with a varint or bytes value:
+    # names that happen to be valid base64 ("Dave", "Chad") decode to anything else.
+    if len(raw) < 2 or not 1 <= raw[0] >> 3 <= 15 or raw[0] & 7 not in (0, 2):
+        return False
+    try:
+        parse_fields(raw)
+    except ProtobufError:
+        return False
+    return True
+
+
+def _looks_encoded(name: str) -> bool:
+    """True for a name column that holds encoded bytes ("+QAC=", base64 protobuf) instead of a name.
+
+    Only one-word strings in the base64 alphabet are suspects. Of those, base64
+    padding, a leading "+" or "/", "+" or "/" next to digits, or a protobuf
+    inside give it away; plain words ("Dave", "Mom/Dad") are names.
+    """
+    if not _BASE64_TEXT.match(name):
+        return False
+    if name.endswith("=") or name[0] in "+/":
+        return True
+    if ("+" in name or "/" in name) and any(c.isdigit() for c in name):
+        return True
+    return _is_base64_protobuf(name)
+
+
+def _name(value) -> str:
+    """A display name from one of WhatsApp's name columns, or "" when it holds no name."""
+    name = _clean_name(value)
+    return "" if name and _looks_encoded(name) else name
+
+
 def _plain_push_name(value) -> str | None:
     """ZPUSHNAME when it is a name. From WhatsApp 2.23 it is a base64 protobuf instead."""
     if not value or not isinstance(value, str):
         return None
-    try:
-        raw = base64.b64decode(value, validate=True)
-        if raw[:1] == b"\x08":
-            parse_fields(raw)
-            return None
-    except (binascii.Error, ValueError):
-        pass
-    return _clean_name(value) or None
+    return _name(value) or None
+
+
+# ── Media paths ───────────────────────────────────────────────────────────────
+
+def _media_rel(path) -> str | None:
+    """A ZWAMEDIAITEM path with "/" separators and no "file://", leading slash, "./" or empty parts."""
+    if not path or not isinstance(path, str):
+        return None
+    path = path.strip()
+    if path[:7].lower() == "file://":
+        path = unquote(path[7:])
+    parts = [p for p in path.replace("\\", "/").split("/") if p not in ("", ".")]
+    return "/".join(parts) or None
+
+
+def _media_core(rel: str) -> str:
+    """The part of a media path from WhatsApp's Media/ folder on: "Media/<chat>/x/y/<uuid>.jpg".
+
+    ZMEDIALOCALPATH is relative to the shared container's Message/ folder, but
+    a path may come with "Message/" in front, or as a full path on the iPhone
+    (".../Shared/AppGroup/<UUID>/Message/Media/..."), or under "Library/".
+    """
+    parts = rel.split("/")
+    if "Message" in parts[:-1]:
+        last = max(i for i, part in enumerate(parts[:-1]) if part == "Message")
+        return "/".join(parts[last + 1:])
+    if "Media" in parts[:-1]:
+        return "/".join(parts[parts.index("Media"):])
+    return rel
 
 
 def _backup_rel(path) -> str | None:
-    """A ZWAMEDIAITEM path ("Media/...") as a backup-relative path in the shared domain."""
-    if not path or not isinstance(path, str):
+    """Where the shared domain keeps the file a ZWAMEDIAITEM path names: "Message/Media/...".
+
+    The path a file is reported under when the backup doesn't list it anywhere.
+    """
+    rel = _media_rel(path)
+    if rel is None:
         return None
-    path = path.lstrip("/")
-    return path if path.startswith(MEDIA_PREFIX) else MEDIA_PREFIX + path
+    return rel if rel.startswith(MEDIA_PREFIX) else MEDIA_PREFIX + rel
+
+
+def _path_variants(rel: str) -> list[str]:
+    """Each relative path the file a ZWAMEDIAITEM path names may be kept at, most likely first."""
+    core = _media_core(rel)
+    out: list[str] = []
+    for candidate in (MEDIA_PREFIX + core, core, rel, MEDIA_PREFIX + rel, "Library/" + core):
+        if candidate not in out:
+            out.append(candidate)
+    return out
+
+
+def _fold(text: str) -> str:
+    """For comparing paths whatever their letter case and Unicode normalization (APFS keeps either)."""
+    return unicodedata.normalize("NFC", text).casefold()
+
+
+# A UUID, or a long run of hex, in a file name: names WhatsApp gives files itself,
+# one per media item. A name like "Invoice.pdf" can belong to many different files.
+_GENERATED_NAME = re.compile(r"[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}|[0-9a-f]{16,}",
+                             re.IGNORECASE)
+
+
+def _trailing_match(a: list[str], b: list[str]) -> int:
+    """How many path parts at the end of ``a`` and ``b`` are the same."""
+    n = 0
+    while n < len(a) and n < len(b) and a[-1 - n] == b[-1 - n]:
+        n += 1
+    return n
+
+
+class _MediaFiles:
+    """Every file the backup lists in WhatsApp's domains, to find media by what ChatStorage says.
+
+    Built from one file-list query per open backup (see WhatsAppExtractor._media_files),
+    never a query per attachment: a backup can list 400,000 files.
+    """
+
+    def __init__(self, entries=(), failed: bool = False):
+        self.failed = failed
+        self.exact: dict[str, set[str]] = {}
+        self.folded: dict[tuple[str, str], str] = {}
+        self.by_name: dict[str, list[tuple[str, str]]] = {}
+        for domain, path in entries:
+            if not isinstance(domain, str) or not isinstance(path, str) or not path:
+                continue
+            self.exact.setdefault(domain, set()).add(path)
+            folded = _fold(path)
+            self.folded.setdefault((domain, folded), path)
+            self.by_name.setdefault(folded.rsplit("/", 1)[-1], []).append((domain, path))
+        others = sorted(d for d in self.exact if d not in MEDIA_DOMAINS)
+        self.domains = [d for d in MEDIA_DOMAINS if d in self.exact] + others
+        self._found: dict[str, tuple[str, str] | None] = {}
+
+    @classmethod
+    def read(cls, backup) -> "_MediaFiles":
+        """One listing of every WhatsApp domain; one per known domain for an accessor without ``domain_like``."""
+        try:
+            try:
+                files = backup.list_files(domain_like=_DOMAINS_LIKE)
+            except TypeError:  # an accessor that only filters by one domain
+                files = [f for domain in MEDIA_DOMAINS for f in backup.list_files(domain=domain)]
+            entries = [(f.get("domain"), f.get("path")) for f in files]
+        except Exception as e:
+            print(f"[whatsapp] could not list media files: {e}", file=sys.stderr, flush=True)
+            return cls(failed=True)
+        return cls((d, p) for d, p in entries if isinstance(d, str) and _OWN_DOMAIN.search(d))
+
+    def domain_of(self, path) -> str | None:
+        """The domain that lists exactly ``path``, or None."""
+        if not isinstance(path, str):
+            return None
+        return next((d for d in self.domains if path in self.exact[d]), None)
+
+    def find(self, path) -> tuple[str, str] | None:
+        """``(domain, relativePath)`` of the file a ZWAMEDIAITEM path names, or None if the backup hasn't got it."""
+        rel = _media_rel(path)
+        if rel is None:
+            return None
+        if rel not in self._found:
+            self._found[rel] = self._find(rel)
+        return self._found[rel]
+
+    def _find(self, rel: str) -> tuple[str, str] | None:
+        variants = _path_variants(rel)
+        for domain in self.domains:
+            files = self.exact[domain]
+            for candidate in variants:
+                if candidate in files:
+                    return domain, candidate
+        for domain in self.domains:
+            for candidate in variants:
+                found = self.folded.get((domain, _fold(candidate)))
+                if found is not None:
+                    return domain, found
+        return self._by_name(rel)
+
+    def _by_name(self, rel: str) -> tuple[str, str] | None:
+        """The file with the same name and trailing folders, wherever WhatsApp moved it.
+
+        Taken when the backup's path ends with the whole of the media path (or the
+        media path ends with the whole of the backup's, for a full path on the
+        iPhone). Otherwise only for a name WhatsApp generated, which no other
+        file has: a document's own name ("Invoice.pdf") can belong to another chat.
+        """
+        tail = _fold(_media_core(rel)).split("/")
+        candidates = self.by_name.get(tail[-1])
+        if not candidates:
+            return None
+        rank = {d: i for i, d in enumerate(self.domains)}
+        scored = []
+        for domain, path in candidates:
+            parts = _fold(path).split("/")
+            n = _trailing_match(parts, tail)
+            whole = (n >= 2 and n == len(tail)) or (n >= 3 and n == len(parts))
+            scored.append((not whole, -n, rank.get(domain, len(rank)), len(path), path, domain))
+        scored.sort()
+        best = scored[0]
+        if not best[0]:  # a whole match
+            return best[5], best[4]
+        if _GENERATED_NAME.search(tail[-1]):
+            return best[5], best[4]
+        return None
 
 
 def _guess_mime(path: str | None, declared) -> str | None:
@@ -421,7 +630,7 @@ class _Context:
         self.member_names: dict[str, str] = {}    # "pn:"/"lid:" -> ZWAGROUPMEMBER name
         self.members: dict[int, str] = {}         # ZWAGROUPMEMBER.Z_PK -> member JID
         self.group_creators: dict[int, str] = {}  # chat Z_PK -> creator JID
-        self.media_paths: set[str] | None = None  # backup-relative Message/ paths
+        self.media: _MediaFiles | None = None     # for an accessor that can't be weakly referenced
 
 
 class WhatsAppExtractor:
@@ -432,10 +641,13 @@ class WhatsAppExtractor:
         # (a reopened backup is a new accessor) and by the file's size and mtime
         # (a backup made again in the same folder keeps its path).
         self._contexts: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+        # Per accessor, the files in WhatsApp's domains (_MediaFiles), read once.
+        self._media: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
     def clear_cache(self) -> None:
         """Forget what was read about every store (names, LIDs, the list of media files)."""
         self._contexts = weakref.WeakKeyDictionary()
+        self._media = weakref.WeakKeyDictionary()
 
     # ── Opening ────────────────────────────────────────────────────────────────
 
@@ -492,6 +704,11 @@ class WhatsAppExtractor:
         if ctx is not None:
             return ctx
         ctx = _Context()
+        if per_backup:  # the store changed since it was read: its media files may have too
+            try:
+                self._media.pop(backup, None)
+            except TypeError:
+                pass
         self._load_owner(backup, ctx)
         self._load_lids(backup, ctx)
         self._load_contacts_v2(backup, ctx)
@@ -500,6 +717,11 @@ class WhatsAppExtractor:
             ctx.owner = self._owner_from_rows(conn, schema)
         if ctx.owner:
             ctx.owner_lids.update(lid for lid, pn in ctx.lid_to_phone.items() if pn == ctx.owner)
+        if not ctx.owner_lids:
+            lid = self._owner_lid_from_rows(conn, schema)
+            if lid:
+                ctx.owner_lids.add(lid)
+                ctx.owner = ctx.owner or ctx.lid_to_phone.get(lid)
         per_backup.clear()
         per_backup[key] = ctx
         return ctx
@@ -544,6 +766,29 @@ class WhatsAppExtractor:
         user, _ = _split_jid(row[0])
         return user if user.isdigit() else None
 
+    def _owner_lid_from_rows(self, conn, schema: _Schema) -> str | None:
+        """The owner's LID, when neither the preferences nor LID.sqlite give one.
+
+        The same reading of system notices as _owner_from_rows, for stores that
+        address them to LIDs (unverified on a real backup). Only a LID that most
+        of those notices go to counts, so a chat with yourself kept under your
+        LID is named "You".
+        """
+        if not schema.has("ZWAMESSAGE", "ZTOJID") or not schema.has("ZWAMESSAGE", "ZISFROMME"):
+            return None
+        try:
+            rows = conn.execute(
+                "SELECT ZTOJID, COUNT(*) AS n FROM ZWAMESSAGE "
+                "WHERE ZISFROMME = 0 AND ZMESSAGETYPE IN (6, 10) AND ZTOJID LIKE '%@lid' "
+                "GROUP BY ZTOJID ORDER BY n DESC"
+            ).fetchall()
+        except sqlite3.Error:
+            return None
+        if not rows or rows[0][1] * 2 <= sum(r[1] for r in rows):
+            return None
+        user, server = _split_jid(rows[0][0])
+        return user if user.isdigit() and server == "lid" else None
+
     def _side_db(self, backup, name: str):
         try:
             path = get_database(backup, name, domain=SHARED_DOMAIN)
@@ -579,7 +824,7 @@ class WhatsAppExtractor:
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(ZWALIDPROPERTIES)")}
                 if {"ZLID", "ZDISPLAYNAME"} <= cols:
                     for row in conn.execute("SELECT ZLID, ZDISPLAYNAME FROM ZWALIDPROPERTIES"):
-                        lid, name = _bare_digits(row[0]), _clean_name(row[1])
+                        lid, name = _bare_digits(row[0]), _name(row[1])
                         if lid and name:
                             ctx.lid_names[lid] = name
         except sqlite3.Error as e:
@@ -619,7 +864,7 @@ class WhatsAppExtractor:
         def push_names():
             if schema.has("ZWAPROFILEPUSHNAME", "ZJID") and schema.has("ZWAPROFILEPUSHNAME", "ZPUSHNAME"):
                 for row in conn.execute("SELECT ZJID, ZPUSHNAME FROM ZWAPROFILEPUSHNAME"):
-                    key, name = key_for(row[0]), _clean_name(row[1])
+                    key, name = key_for(row[0]), _name(row[1])
                     if key and name:
                         ctx.push_names[key] = name
 
@@ -628,7 +873,7 @@ class WhatsAppExtractor:
                 type_filter = "WHERE ZSESSIONTYPE = 0" if schema.has("ZWACHATSESSION", "ZSESSIONTYPE") else ""
                 for row in conn.execute(f"SELECT ZCONTACTJID, ZPARTNERNAME FROM ZWACHATSESSION {type_filter}"):
                     user, server = _split_jid(row[0])
-                    name = _clean_name(row[1])
+                    name = _name(row[1])
                     if user.isdigit() and server in _PHONE_SERVERS and name and not _phone_like(name):
                         ctx.partner_names[user] = name
 
@@ -640,7 +885,7 @@ class WhatsAppExtractor:
                     ctx.members[row["Z_PK"]] = row["ZMEMBERJID"]
                     key = key_for(row["ZMEMBERJID"])
                     for c in name_cols:
-                        name = _clean_name(row[c])
+                        name = _name(row[c])
                         if key and name and not _phone_like(name):
                             ctx.member_names.setdefault(key, name)
                             break
@@ -660,15 +905,29 @@ class WhatsAppExtractor:
                 print(f"[whatsapp] could not read {source.__name__} from {CHAT_DB}: {e}",
                       file=sys.stderr, flush=True)
 
-    def _media_paths(self, backup, ctx: _Context) -> set[str]:
-        if ctx.media_paths is None:
-            try:
-                files = backup.list_files(domain=SHARED_DOMAIN, path_like=MEDIA_PREFIX + "%")
-                ctx.media_paths = {f["path"] for f in files}
-            except Exception as e:
-                print(f"[whatsapp] could not list media files: {e}", file=sys.stderr, flush=True)
-                ctx.media_paths = set()
-        return ctx.media_paths
+    def _media_files(self, backup, ctx: _Context | None = None) -> _MediaFiles:
+        """The files in WhatsApp's domains, listed once per accessor (once per store read without a weak reference)."""
+        try:
+            media = self._media.get(backup)
+        except TypeError:  # an accessor that can't be weakly referenced
+            if ctx is None:
+                return _MediaFiles.read(backup)
+            if ctx.media is None:
+                ctx.media = _MediaFiles.read(backup)
+            return ctx.media
+        if media is None:
+            media = self._media[backup] = _MediaFiles.read(backup)
+        return media
+
+    def media_domain(self, backup, path) -> str | None:
+        """The domain of the backup that holds ``path``, a ``filename`` or ``thumbnail_path`` given out here.
+
+        For a caller that kept only the path and reads the file itself with
+        ``backup.get_file(path, domain)``: nearly always SHARED_DOMAIN, but a
+        file WhatsApp kept elsewhere is reported under its own domain's path.
+        None when the backup doesn't list it.
+        """
+        return self._media_files(backup).domain_of(path)
 
     # ── Names ──────────────────────────────────────────────────────────────────
 
@@ -714,7 +973,7 @@ class WhatsAppExtractor:
         jid = row["ZCONTACTJID"] or ""
         session_type = row["ZSESSIONTYPE"]
         _, server = _split_jid(jid)
-        partner_name = _clean_name(row["ZPARTNERNAME"])
+        partner_name = _name(row["ZPARTNERNAME"])
         handle = ""
         if server == "g.us" or session_type == 1:
             chat_type, name = "group", partner_name or "WhatsApp group"
@@ -809,10 +1068,10 @@ class WhatsAppExtractor:
             except ValueError:
                 return None
             subject = data.get("subject") if isinstance(data, dict) else None
-            return _clean_name(subject) or None
+            return _name(subject) or None
         if "@" in text and " " not in text:
             return None  # a JID, not a name
-        return _clean_name(text) or None
+        return _name(text) or None
 
     def _call(self, meta, from_me: bool) -> dict:
         call_log = sub_message(sub_message(meta, 87) or [], 1) if meta else None
@@ -926,10 +1185,14 @@ class WhatsAppExtractor:
         if media_pk is None:
             return None
         rel = _backup_rel(row["mi_ZMEDIALOCALPATH"])
-        thumb = _backup_rel(row["mi_ZXMPPTHUMBPATH"] or row["mi_ZTHUMBNAILLOCALPATH"])
         if rel is None and msg_type not in _MEDIA_TYPES:
             return None
-        paths = self._media_paths(backup, ctx)
+        media = self._media_files(backup, ctx)
+        found = media.find(row["mi_ZMEDIALOCALPATH"]) if rel else None
+        domain = SHARED_DOMAIN
+        if found:
+            domain, rel = found
+        thumb = self._thumbnail(row, media)
         declared = row["mi_ZVCARDSTRING"] if msg_type not in (CONTACT, DELETED, LOCATION) else None
         title = _text(row["mi_ZTITLE"])
         if msg_type == DOCUMENT and title:
@@ -944,11 +1207,15 @@ class WhatsAppExtractor:
             "mime_type": _guess_mime(rel, declared),
             "transfer_name": name,
             "total_bytes": _int(row["mi_ZFILESIZE"]) or None,
-            "thumbnail_path": thumb if thumb and thumb in paths else None,
+            "thumbnail_path": thumb,
             "width": None,
             "height": None,
             "duration": None,
-            "available": bool(rel and rel in paths),
+            "available": found is not None,
+            # Why it isn't: "not_downloaded" (WhatsApp never saved it on the iPhone: no
+            # ZMEDIALOCALPATH) or "not_in_backup" (saved, but the backup doesn't list it).
+            "missing_reason": None if found else ("not_in_backup" if rel else "not_downloaded"),
+            "domain": domain,
         }
         if msg_type == IMAGE:
             height, width = _float_or_none(row["mi_ZLATITUDE"]), _float_or_none(row["mi_ZLONGITUDE"])
@@ -960,12 +1227,20 @@ class WhatsAppExtractor:
                 attachment["duration"] = duration
         return attachment
 
+    @staticmethod
+    def _thumbnail(row, media: _MediaFiles) -> str | None:
+        """Backup-relative path of a media row's thumbnail (or map preview), or None if the backup hasn't got it."""
+        for column in ("mi_ZXMPPTHUMBPATH", "mi_ZTHUMBNAILLOCALPATH"):
+            found = media.find(row[column])
+            if found:
+                return found[1]
+        return None
+
     def _location(self, row, backup, ctx) -> dict:
-        thumb = _backup_rel(row["mi_ZXMPPTHUMBPATH"] or row["mi_ZTHUMBNAILLOCALPATH"])
         lat, lon = _float_or_none(row["mi_ZLATITUDE"]), _float_or_none(row["mi_ZLONGITUDE"])
         if lat == 0 and lon == 0:
             lat = lon = None
-        thumb = thumb if thumb and thumb in self._media_paths(backup, ctx) else None
+        thumb = self._thumbnail(row, self._media_files(backup, ctx))
         return {
             "latitude": lat,
             "longitude": lon,
@@ -1483,18 +1758,24 @@ class WhatsAppExtractor:
             conn.close()
         if row is None:
             return {"error": "Attachment not found"}
+        columns = ("ZXMPPTHUMBPATH", "ZTHUMBNAILLOCALPATH") if thumbnail else ("ZMEDIALOCALPATH",)
+        media = self._media_files(backup)
+        # Where the file list has it, else where it would usually be (an accessor
+        # whose list failed, or left the file out, may still extract it).
+        places = [found for found in (media.find(row[c]) for c in columns) if found]
+        if not places:
+            places = [(SHARED_DOMAIN, rel) for rel in (_backup_rel(row[c]) for c in columns) if rel]
+        for domain, rel in places:
+            path = backup.get_file(rel, domain=domain)
+            if path and os.path.exists(path):
+                break
+        else:
+            return {"error": "Attachment file not found in backup"}
         if thumbnail:
-            rel = _backup_rel(row["ZXMPPTHUMBPATH"] or row["ZTHUMBNAILLOCALPATH"])
             mime = "image/jpeg"
         else:
-            rel = _backup_rel(row["ZMEDIALOCALPATH"])
             declared = row["ZVCARDSTRING"] if row["msg_type"] not in (CONTACT, DELETED, LOCATION) else None
             mime = _guess_mime(rel, declared)
-        if not rel:
-            return {"error": "Attachment file not found in backup"}
-        path = backup.get_file(rel, domain=SHARED_DOMAIN)
-        if not path or not os.path.exists(path):
-            return {"error": "Attachment file not found in backup"}
         title = _text(row["ZTITLE"])
         name = title if row["msg_type"] == DOCUMENT and title and not thumbnail else os.path.basename(rel)
         return {"path": path, "mime_type": mime, "filename": name}
