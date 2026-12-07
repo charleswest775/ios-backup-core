@@ -42,12 +42,16 @@ def detect_message_schema(conn: sqlite3.Connection) -> dict:
                                 chats; not in the oldest sms.db files)
         has_transfer_name     — 'transfer_name' in attachment table (likewise)
         has_total_bytes       — 'total_bytes' in attachment table (likewise)
+        has_join_message_date — 'message_date' in chat_message_join (iOS 11+):
+                                each message's date beside its chat, indexed
+                                with the chat, so a chat reads in date order
         uses_nanoseconds      — timestamps stored as nanoseconds (iOS 14+)
     """
     msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(message)").fetchall()}
     handle_cols = {r[1] for r in conn.execute("PRAGMA table_info(handle)").fetchall()}
     chat_cols = {r[1] for r in conn.execute("PRAGMA table_info(chat)").fetchall()}
     attachment_cols = {r[1] for r in conn.execute("PRAGMA table_info(attachment)").fetchall()}
+    join_cols = {r[1] for r in conn.execute("PRAGMA table_info(chat_message_join)").fetchall()}
     return {
         'has_attributed_body':   'attributedBody'     in msg_cols,
         'has_payload_data':      'payload_data'       in msg_cols,
@@ -68,6 +72,7 @@ def detect_message_schema(conn: sqlite3.Connection) -> dict:
         'has_chat_display_name': 'display_name'       in chat_cols,
         'has_transfer_name':     'transfer_name'      in attachment_cols,
         'has_total_bytes':       'total_bytes'        in attachment_cols,
+        'has_join_message_date': 'message_date'       in join_cols,
         'uses_nanoseconds':      db_uses_nanoseconds(conn),
     }
 

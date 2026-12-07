@@ -120,6 +120,8 @@ class MessageExtractor:
         self._count_cache: dict[tuple, int] = {}
         # Cache of sms.db column sets, keyed by db_path
         self._pragma_cache: dict[str, dict] = {}
+        # Whether chat_message_join's dates can page each chat, per (db_path, chat_id)
+        self._join_order_cache: dict[tuple, bool] = {}
 
     def _get_sms_db(self, backup) -> Optional[str]:
         # Brings sms.db-wal along, so SQLite merges recent uncommitted writes
@@ -147,6 +149,7 @@ class MessageExtractor:
         self._connections.clear()
         self._count_cache.clear()
         self._pragma_cache.clear()
+        self._join_order_cache.clear()
         for conn in connections:
             conn.close()
 
@@ -155,6 +158,77 @@ class MessageExtractor:
         if db_path not in self._pragma_cache:
             self._pragma_cache[db_path] = detect_message_schema(conn)
         return self._pragma_cache[db_path]
+
+    # ── The order a conversation reads in ────────────────────────────────────
+    #
+    # get_messages pages a chat newest first by date (message.date), then by
+    # ROWID for messages with the same date, and get_message_offset counts in
+    # the same order. Not by ROWID alone: ROWIDs follow the order messages
+    # reached the phone, which isn't the order they were sent when a phone
+    # downloads its history from Messages in iCloud. Paging by ROWID then
+    # opened a chat on old messages and left some of a day's messages on a
+    # page not yet loaded.
+    #
+    # Raw dates sort in time order even in an sms.db that holds both units:
+    # every seconds date is below NANOSECOND_THRESHOLD and every nanosecond
+    # date above it, and seconds were only written before nanoseconds were
+    # (iOS 10 and older). A missing date sorts as the oldest (SQLite puts NULL
+    # first).
+
+    def _pages_by_join_date(self, db_path: str, conn: sqlite3.Connection, chat_id: int) -> bool:
+        """Whether this chat can page by chat_message_join.message_date.
+
+        iOS 11 and later keep each message's date in chat_message_join too,
+        indexed with the chat, so a conversation reads in date order without
+        sorting all of it for every page. It is used when every one of the chat's rows there
+        has its message and the same date as it, so it pages in exactly the
+        message.date order; otherwise the chat pages by message.date itself
+        (slower on a long chat). Checked once per chat.
+        """
+        key = (db_path, chat_id)
+        if key not in self._join_order_cache:
+            usable = bool(self._schema(db_path, conn).get("has_join_message_date"))
+            if usable:
+                usable = conn.execute("""
+                    SELECT 1 FROM chat_message_join cmj
+                    LEFT JOIN message m ON m.ROWID = cmj.message_id
+                    WHERE cmj.chat_id = ? AND (m.ROWID IS NULL OR cmj.message_date IS NOT m.date)
+                    LIMIT 1
+                """, (chat_id,)).fetchone() is None
+            self._join_order_cache[key] = usable
+        return self._join_order_cache[key]
+
+    def get_message_offset(self, backup, chat_id: int, message_id: int) -> dict:
+        """Where one message sits in its conversation: ``{"offset", "found"}``.
+
+        ``offset`` is how many of the chat's messages come before it in
+        get_messages' order (newest first), which is the offset of the page
+        that starts at it. ``found`` is False when the message isn't in that
+        chat (offset 0).
+        """
+        db_path = self._get_sms_db(backup)
+        if not db_path:
+            return {"error": "sms.db not found"}
+        conn = self._get_conn(db_path, backup)
+        in_chat = "m.ROWID IN (SELECT message_id FROM chat_message_join WHERE chat_id = ?)"
+        row = conn.execute(
+            f"SELECT m.date FROM message m WHERE m.ROWID = ? AND {in_chat}", (message_id, chat_id)
+        ).fetchone()
+        if row is None:
+            return {"offset": 0, "found": False}
+        date = row[0]
+        if date is None:
+            # NULL sorts oldest: every dated message is newer, and the undated ones with a higher ROWID
+            newer = conn.execute(
+                f"SELECT COUNT(*) FROM message m WHERE {in_chat} AND (m.date IS NOT NULL OR m.ROWID > ?)",
+                (chat_id, message_id),
+            ).fetchone()[0]
+        else:
+            newer = conn.execute(
+                f"SELECT COUNT(*) FROM message m WHERE {in_chat} AND (m.date > ? OR (m.date = ? AND m.ROWID > ?))",
+                (chat_id, date, date, message_id),
+            ).fetchone()[0]
+        return {"offset": newer, "found": True}
 
     def list_conversations(self, backup, contacts: dict) -> dict:
         """List all conversations with preview info."""
@@ -260,7 +334,12 @@ class MessageExtractor:
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
     ) -> dict:
-        """Get paginated messages from a conversation."""
+        """One page of a conversation, oldest first.
+
+        ``offset`` counts back from the newest message, in date order (see
+        "The order a conversation reads in"); ``next_offset`` is the offset of
+        the next, older page.
+        """
         db_path = self._get_sms_db(backup)
         if not db_path:
             return {"messages": [], "error": "sms.db not found"}
@@ -325,25 +404,39 @@ class MessageExtractor:
                 date_clauses.append(date_sql)
                 date_params += range_params
             where_extra = (" AND " + " AND ".join(date_clauses)) if date_clauses else ""
-            # The date clauses need their own message join in the page subquery.
-            # Without it m.date is the outer row's date, so LIMIT/OFFSET would
-            # page the whole chat instead of the messages in the date range.
-            page_join = "INNER JOIN message m ON m.ROWID = cmj.message_id" if date_clauses else ""
+
+            # The page: the chat's messages newest first by date, then ROWID
+            # (see "The order a conversation reads in" above). The date clauses
+            # are on the page's own message rows, so LIMIT/OFFSET page the
+            # messages in the date range, not the whole chat.
+            page_date_sql, _ = apple_date_range_sql("pm.date", date_from, date_to)
+            page_where = f" AND {page_date_sql}" if page_date_sql else ""
+            if self._pages_by_join_date(db_path, conn, chat_id):
+                page_join = "INNER JOIN message pm ON pm.ROWID = cmj.message_id" if page_where else ""
+                page_sql = f"""
+                    SELECT DISTINCT cmj.message_id
+                    FROM chat_message_join cmj
+                    {page_join}
+                    WHERE cmj.chat_id = ?{page_where}
+                    ORDER BY cmj.message_date DESC, cmj.message_id DESC
+                    LIMIT ? OFFSET ?
+                """
+            else:
+                page_sql = f"""
+                    SELECT pm.ROWID
+                    FROM message pm
+                    WHERE pm.ROWID IN (SELECT message_id FROM chat_message_join WHERE chat_id = ?){page_where}
+                    ORDER BY pm.date DESC, pm.ROWID DESC
+                    LIMIT ? OFFSET ?
+                """
 
             rows = conn.execute(f"""
                 SELECT {', '.join(select_parts)}
                 FROM message m
                 LEFT JOIN handle h ON h.ROWID = m.handle_id
                 {other_handle_join}
-                WHERE m.ROWID IN (
-                    SELECT DISTINCT cmj.message_id
-                    FROM chat_message_join cmj
-                    {page_join}
-                    WHERE cmj.chat_id = ?{where_extra}
-                    ORDER BY cmj.message_id DESC
-                    LIMIT ? OFFSET ?
-                )
-                ORDER BY m.date DESC
+                WHERE m.ROWID IN ({page_sql})
+                ORDER BY m.date DESC, m.ROWID DESC
             """, (*date_params, limit, offset)).fetchall()
 
             rows = list(rows)[::-1]
