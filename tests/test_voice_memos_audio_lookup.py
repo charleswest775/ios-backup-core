@@ -137,6 +137,14 @@ def test_no_query_elsewhere_when_every_file_is_beside_the_database(tmp_path):
     assert not [q for q in backup.queries if q[1] and q[1].lower() == "%recordings/%"]
 
 
+def test_recordings_kept_in_icloud_only_are_not_looked_for_elsewhere(tmp_path):
+    rows = [{"Z_PK": 1, "ZDATE": 1.0, "ZUNIQUEID": "0A1B2C3D-1111", "ZPATH": OLD, "ZFLAGS": 0x2}]
+    backup = _CountingBackup({(VOICE_MEMOS_DOMAIN, VOICE_MEMOS_DB_PATH): _store(_db_file(tmp_path), recordings=rows)})
+    memo = VoiceMemoExtractor().list_voice_memos(backup)["voice_memos"][0]
+    assert memo["audio_missing_reason"] == "in_icloud_only"
+    assert not [q for q in backup.queries if q[1] and q[1].lower() == "%recordings/%"]
+
+
 def test_a_copy_that_cant_be_had_falls_back_to_another(tmp_path):
     """Listed beside the database but not extractable there; the old place has it."""
     old = _audio(tmp_path, "old.m4a")

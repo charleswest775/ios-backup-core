@@ -477,7 +477,8 @@ class VoiceMemoExtractor:
             local = _float(row["ZLOCALDURATION"])
             duration = local if local is not None and local > 0 else _float(row["ZDURATION"])
             path_name = _basename(_text(row["ZPATH"]))
-            files = listing.locate(path_name, unique_id)
+            needs_download = bool((_int(flags) or 0) & _NEEDS_DOWNLOAD)
+            files = listing.locate(path_name, unique_id, look_elsewhere=not needs_download)
             file_name = files[0].name if files else path_name
             if files:
                 missing = None
@@ -630,11 +631,16 @@ class _Listing:
             self._elsewhere = self._read_elsewhere()
         return self._elsewhere
 
-    def locate(self, path_name, unique_id) -> list:
+    def locate(self, path_name, unique_id, look_elsewhere: bool = True) -> list:
         """A recording's files in the database's folder; else (one manifest query for every
-        recording) the same name in the other places. All carry one file name."""
+        recording) the same name in the other places. All carry one file name.
+
+        ``look_elsewhere`` is False for a recording the phone itself kept in
+        iCloud only (ZFLAGS 0x2): it has no file anywhere, and a library of
+        those alone shouldn't cost the extra query.
+        """
         files = self.here.find(path_name, unique_id)
-        if not files and (path_name or (unique_id and len(unique_id) >= 8)):
+        if not files and look_elsewhere and (path_name or (unique_id and len(unique_id) >= 8)):
             files = self.elsewhere().find(path_name, unique_id)
         return _same_name(files)
 
@@ -706,8 +712,8 @@ class VoiceMemoAudio:
                 return path, None
             there = _in_backup_folder(backup, file.hash)
             in_folder = in_folder or there
-            _log(f"recording {memo['id']}: its audio ({file.domain}, {file.path}) couldn't be had from the "
-                 f"backup ({'the file is in its folder' if there else 'not in its folder'})")
+            _log(f"recording {memo['id']}: its audio in {file.domain}, {posixpath.dirname(file.path) or '.'} "
+                 f"couldn't be had from the backup ({'the file is in its folder' if there else 'not in its folder'})")
         return None, "unreadable" if in_folder else "missing_from_folder"
 
     def path(self, memo_id) -> str | None:
