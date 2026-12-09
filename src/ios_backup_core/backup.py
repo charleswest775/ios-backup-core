@@ -7,6 +7,8 @@ Electron/sidecar-specific pieces removed. Logging stripped — library is silent
 The BackupReader high-level API wires all extractors together for convenience.
 """
 
+import contextlib
+import errno
 import hashlib
 import os
 import plistlib
@@ -16,6 +18,9 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Protocol, runtime_checkable
@@ -42,6 +47,40 @@ DAMAGED_MBDB_MESSAGE = (
     "This backup was made by iOS 9 or earlier, and its list of files "
     "(Manifest.mbdb) is damaged or incomplete, so it can't be opened."
 )
+
+
+# An encrypted backup's files are decrypted into a temp folder ("iosbackup_<process
+# id>-<random>" in the system's temp folder) to be read, and each copy is kept for
+# the next time it's asked for. Copies used to be kept until the backup was
+# closed, however many there were, so a long session or a big save could fill the
+# temp folder's drive, and on Linux, where /tmp is often a few GB of memory, it
+# did: every file after that "wasn't in the backup" (in-app report OE-270). Now:
+#
+# - Copies are kept to DECRYPTED_BUDGET_BYTES. Past that, the copies handed out
+#   longest ago are deleted (and decrypted again if asked for), never a database
+#   (it may be open) nor one handed out in the last IN_USE_SECONDS: the app may be
+#   playing it, or have just given it to another app.
+# - Copies made inside transient_copies() (a save, which is done with each file
+#   once it's written) can go once they're JUST_HANDED_OUT_SECONDS old.
+# - When a file can't be decrypted for want of room, every copy not handed out in
+#   the last JUST_HANDED_OUT_SECONDS (nor held with hold()) is deleted, and the file
+#   is tried once more.
+# - A file that couldn't be had for a reason that can pass (no room, a drive that
+#   went away, a file it can't read) isn't remembered as missing: it's tried again
+#   when asked for again, and file_error() says why it failed.
+DECRYPTED_BUDGET_BYTES = 1024 ** 3
+IN_USE_SECONDS = 10 * 60
+JUST_HANDED_OUT_SECONDS = 2
+TEMP_DIR_PREFIX = "iosbackup_"
+
+
+def temp_dir_prefix() -> str:
+    """The start of this process's temp folder name: "iosbackup_<process id>-".
+
+    An app that stops its engine by killing it can remove folders whose process
+    has ended, which hold decrypted files from that engine's backups.
+    """
+    return f"{TEMP_DIR_PREFIX}{os.getpid()}-"
 
 
 def manifest_format(backup_dir: str) -> Optional[str]:
@@ -118,8 +157,18 @@ class LocalBackupAccessor:
         self._decrypted_backup = decrypted_backup
         self._manifest_db_path: Optional[str] = None
         self._manifest_conn: Optional[sqlite3.Connection] = None
-        self._temp_dir = tempfile.mkdtemp(prefix="iosbackup_")
+        self._temp_dir = tempfile.mkdtemp(prefix=temp_dir_prefix())
         self._file_cache: dict[str, Optional[str]] = {}
+        # Why a file couldn't be had this time, by cache key, when that can pass
+        # ("no_space", "missing_from_folder", "unreadable"); see file_error().
+        self._file_errors: dict[str, str] = {}
+        # The decrypted copies that can be deleted to make room, the one handed out
+        # longest ago first (databases aren't here: they may be open).
+        self._copies: "OrderedDict[str, _Copy]" = OrderedDict()
+        self._copies_bytes = 0
+        self._held: dict[str, float] = {}  # path -> until when (time.monotonic()) hold() keeps it
+        self._transient = 0  # how deep in transient_copies()
+        self.budget_bytes = DECRYPTED_BUDGET_BYTES
 
     # -- Protocol properties -------------------------------------------------
 
@@ -155,32 +204,38 @@ class LocalBackupAccessor:
             if not cached:
                 return None
             if os.path.exists(cached):
+                self._touch(cached)
                 return cached
             # Found before, gone now: a temp copy removed by a cleaner, or the
             # drive holding the backup unplugged. Look it up again instead of
             # handing out a path that can't be opened.
             del self._file_cache[cache_key]
+            self._forget_copy(cached)
 
         output_path = os.path.join(self._temp_dir, _temp_name(domain, relative_path))
 
         if self._encrypted and self._decrypted_backup:
-            try:
-                self._ensure_temp_dir()
-                self._decrypted_backup.extract_file(
-                    relative_path=relative_path,
-                    domain_like=domain,
-                    output_filename=output_path,
-                )
-                if os.path.exists(output_path):
-                    self._file_cache[cache_key] = output_path
-                    return output_path
-            except Exception as e:
+            self._file_errors.pop(cache_key, None)
+            error = self._decrypt(relative_path, domain, output_path)
+            if error is not None and _out_of_space(error) and self._make_room(urgent=True):
+                error = self._decrypt(relative_path, domain, output_path)
+            if error is not None:
                 print(
-                    f"[backup.get_file] extract_file failed for {domain}:{relative_path}: {e}",
+                    f"[backup.get_file] extract_file failed for {domain}:{relative_path}: {error}",
                     file=sys.stderr, flush=True,
                 )
-                self._file_cache[cache_key] = None
+                why = _why_not_had(error, self._backup_dir)
+                if why:
+                    # It may be had later (room freed, a drive plugged back in): don't remember it as missing.
+                    self._file_errors[cache_key] = why
+                else:
+                    self._file_cache[cache_key] = None
                 return None
+            if os.path.exists(output_path):
+                self._file_cache[cache_key] = output_path
+                self._track(cache_key, output_path)
+                self._make_room(keep=output_path)
+                return output_path
         else:
             # Unencrypted: look up file hash in Manifest.db
             file_hash = self._lookup_file_hash(relative_path, domain)
@@ -192,6 +247,50 @@ class LocalBackupAccessor:
 
         self._file_cache[cache_key] = None
         return None
+
+    def file_error(self, relative_path: str, domain: str = "HomeDomain") -> Optional[str]:
+        """Why the last get_file of this file in an encrypted backup came back None, when that can pass.
+
+        "no_space": there was no room to decrypt it, even after deleting older
+        copies. "missing_from_folder": the backup lists it but its folder doesn't
+        have it (or the drive went away). "unreadable": any other error reading it.
+        None when it was had, wasn't asked for, or isn't in the backup at all.
+        """
+        return self._file_errors.get(f"{domain}:{relative_path}")
+
+    @contextlib.contextmanager
+    def transient_copies(self):
+        """Inside this, newly decrypted copies are only needed until the caller is done with each.
+
+        For a save, which writes each file before asking for the next: past the
+        budget, its copies go as soon as they're JUST_HANDED_OUT_SECONDS old, so it
+        needs room for about one file, not all it saves. A copy that was already
+        kept before (a photo on screen) is left as it was.
+        """
+        self._transient += 1
+        try:
+            yield self
+        finally:
+            self._transient -= 1
+
+    def hold(self, path: str, seconds: float = IN_USE_SECONDS) -> None:
+        """Keep the decrypted copy at ``path`` for ``seconds``, even when room is short.
+
+        For a copy handed to something outside this process, which reads it later
+        or as it goes: a video the app plays straight from the temp folder.
+        """
+        if path in self._copies:
+            self._held[path] = time.monotonic() + seconds
+
+    def drop_copy(self, path: str) -> bool:
+        """Delete the decrypted copy at ``path`` now and forget it; get_file decrypts it again if asked.
+
+        False if ``path`` isn't one of this backup's deletable copies, or can't be
+        deleted (on Windows, while something has it open).
+        """
+        if path not in self._copies:
+            return False
+        return self._drop(path)
 
     def locate_file(self, file_hash: str) -> Optional[str]:
         """Where an unencrypted backup keeps the file stored under *file_hash*, or None.
@@ -316,6 +415,10 @@ class LocalBackupAccessor:
         """Remove the temporary directory used for extracted files."""
         if os.path.exists(self._temp_dir):
             shutil.rmtree(self._temp_dir, ignore_errors=True)
+        if getattr(self, "_copies", None):  # (not there in __del__ of an accessor whose __init__ failed)
+            self._copies.clear()  # gone with the folder; get_file sees that and decrypts again
+            self._copies_bytes = 0
+            self._held.clear()
 
     def __del__(self):
         try:
@@ -332,6 +435,81 @@ class LocalBackupAccessor:
         gone too (get_file and get_database notice and make them again).
         """
         os.makedirs(self._temp_dir, exist_ok=True)
+
+    def _decrypt(self, relative_path: str, domain: str, output_path: str) -> Optional[Exception]:
+        """Decrypt one file to ``output_path``; the error if it couldn't be, else None."""
+        try:
+            self._ensure_temp_dir()
+            self._decrypted_backup.extract_file(
+                relative_path=relative_path,
+                domain_like=domain,
+                output_filename=output_path,
+            )
+            return None
+        except Exception as e:
+            # A write that ran out of room leaves what it had written (it would only take up space).
+            with contextlib.suppress(OSError):
+                os.remove(output_path)
+            return e
+
+    def _track(self, cache_key: str, path: str) -> None:
+        """Count a new decrypted copy toward the budget, unless it's a database (it may be open)."""
+        if path in self._copies or _is_database(path):
+            return
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return
+        self._copies[path] = _Copy(cache_key, size, time.monotonic(), self._transient > 0)
+        self._copies_bytes += size
+
+    def _touch(self, path: str) -> None:
+        """A copy was handed out again: it's now the last to go. Outside a save it's no longer transient."""
+        copy = self._copies.get(path)
+        if copy is None:
+            return
+        copy.used = time.monotonic()
+        if not self._transient:
+            copy.transient = False
+        self._copies.move_to_end(path)
+
+    def _forget_copy(self, path: str) -> None:
+        copy = self._copies.pop(path, None)
+        if copy is not None:
+            self._copies_bytes -= copy.size
+        self._held.pop(path, None)
+
+    def _drop(self, path: str) -> bool:
+        copy = self._copies.get(path)
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False  # open elsewhere (Windows won't delete it): leave it
+        self._forget_copy(path)
+        if copy is not None and self._file_cache.get(copy.key) == path:
+            del self._file_cache[copy.key]
+        return True
+
+    def _make_room(self, keep: Optional[str] = None, urgent: bool = False) -> bool:
+        """Delete copies, the one handed out longest ago first, to get back within the budget.
+
+        ``urgent`` (a file couldn't be decrypted for want of room): delete every
+        copy that may go, budget or not. True if anything was deleted.
+        """
+        now = time.monotonic()
+        freed = False
+        for path, copy in list(self._copies.items()):
+            if not urgent and self._copies_bytes <= self.budget_bytes:
+                break
+            if path == keep or self._held.get(path, 0) > now:
+                continue
+            in_use = JUST_HANDED_OUT_SECONDS if (urgent or copy.transient) else IN_USE_SECONDS
+            if now - copy.used < in_use:
+                continue
+            freed = self._drop(path) or freed
+        return freed
 
     def _get_manifest_db(self) -> Optional[str]:
         """Path to the backup's file list as a Manifest.db-shaped SQLite database.
@@ -409,6 +587,62 @@ class LocalBackupAccessor:
 
 
 _SQLITE_COMPANIONS = ("-wal", "-shm", "-journal")
+_SQLITE_HEADER = b"SQLite format 3\x00"
+
+
+@dataclass
+class _Copy:
+    """A decrypted copy that may be deleted to make room."""
+    key: str  # its key in _file_cache
+    size: int
+    used: float  # time.monotonic() when last handed out
+    transient: bool  # made inside transient_copies() and not handed out since outside it
+
+
+def _is_database(path: str) -> bool:
+    """A SQLite database or one of its companion files, which stay: a connection may have them open."""
+    if path.endswith(_SQLITE_COMPANIONS):
+        return True
+    try:
+        with open(path, "rb") as f:
+            return f.read(len(_SQLITE_HEADER)) == _SQLITE_HEADER
+    except OSError:
+        return False
+
+
+def _out_of_space(error: BaseException) -> bool:
+    """The drive (or the user's quota on it) had no room to write the file."""
+    # ERROR_HANDLE_DISK_FULL (39) and ERROR_DISK_FULL (112) on Windows; Python maps 112 to ENOSPC.
+    return isinstance(error, OSError) and (
+        error.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC))
+        or getattr(error, "winerror", None) in (39, 112))
+
+
+def _why_not_had(error: BaseException, backup_dir: str) -> Optional[str]:
+    """Why decrypting a file failed, if the reason can pass, or None if the file just isn't there.
+
+    The decryptors raise a bare FileNotFoundError (no errno) for a file the
+    backup doesn't list; anything else that isn't an OSError (a key that can't be
+    unwrapped, a folder or an empty file) won't change either.
+    """
+    if not isinstance(error, OSError):
+        return None
+    if _out_of_space(error):
+        return "no_space"
+    if isinstance(error, FileNotFoundError):
+        if error.errno is None:
+            return None
+        if isinstance(error.filename, str) and _is_inside(error.filename, backup_dir):
+            return "missing_from_folder"
+    return "unreadable"
+
+
+def _is_inside(path: str, folder: str) -> bool:
+    try:
+        folder = os.path.abspath(folder)
+        return os.path.commonpath([os.path.abspath(path), folder]) == folder
+    except ValueError:  # on another drive
+        return False
 
 
 def _temp_name(domain: str, relative_path: str) -> str:
