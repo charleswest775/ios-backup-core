@@ -62,8 +62,9 @@ which in an encrypted backup would mean decrypting every recording. A
 recording whose audio isn't in the backup says why: ``"in_icloud_only"`` when
 ZFLAGS has 0x2, else ``"not_in_backup"``. A file the manifest lists can still
 fail to come out when it is fetched (VoiceMemoAudio.fetch): then the reason is
-``"missing_from_folder"`` (the backup's folder doesn't have it) or
-``"unreadable"`` (it's there but couldn't be read or decrypted). Transcripts
+``"missing_from_folder"`` (the backup's folder doesn't have it), ``"no_space"``
+(no room on this computer to decrypt it) or ``"unreadable"`` (it's there but
+couldn't be read or decrypted). Transcripts
 (iOS 18+) live inside the audio file, not the database, and are read one at a
 time by get_transcript.
 
@@ -691,9 +692,10 @@ class VoiceMemoAudio:
         Why: ``"not_found"`` (no such recording), ``"in_icloud_only"`` or
         ``"not_in_backup"`` (as listed: the manifest has no file for it),
         ``"missing_from_folder"`` (the manifest lists its file, but the
-        backup's folder doesn't have it) or ``"unreadable"`` (the file is there
-        but couldn't be read or decrypted). Each copy of the file the manifest
-        lists is tried, the database's folder first.
+        backup's folder doesn't have it), ``"no_space"`` (an encrypted backup's
+        file couldn't be decrypted for want of room on this computer) or
+        ``"unreadable"`` (the file is there but couldn't be read or decrypted).
+        Each copy of the file the manifest lists is tried, the database's folder first.
         """
         memo = self.memo(memo_id)
         if memo is None or self._listing is None:
@@ -710,6 +712,10 @@ class VoiceMemoAudio:
                 path = None
             if path and os.path.exists(path):
                 return path, None
+            file_error = getattr(backup, "file_error", None)
+            if callable(file_error) and file_error(file.path, file.domain) == "no_space":
+                _log(f"recording {memo['id']}: no room on this computer to decrypt its audio")
+                return None, "no_space"
             there = _in_backup_folder(backup, file.hash)
             in_folder = in_folder or there
             _log(f"recording {memo['id']}: its audio in {file.domain}, {posixpath.dirname(file.path) or '.'} "
