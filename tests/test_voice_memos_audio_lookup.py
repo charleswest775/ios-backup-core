@@ -166,6 +166,20 @@ def test_why_a_listed_file_cant_be_had(tmp_path):
     assert audio.fetch("../x") == (None, "not_found")
 
 
+def test_no_room_to_decrypt_is_said_as_such(tmp_path):
+    """OE-270: an encrypted backup's recording that couldn't be decrypted for want of room on the
+    computer is "no_space", which the user can fix, not "unreadable"."""
+
+    class _FullTempFolder(_CountingBackup):
+        def file_error(self, relative_path, domain="HomeDomain"):
+            return "no_space" if relative_path == f"Recordings/{OLD}" else None
+
+    files = {(VOICE_MEMOS_DOMAIN, VOICE_MEMOS_DB_PATH): _store(_db_file(tmp_path), recordings=_rows())}
+    backup = _FullTempFolder(files, unreadable={(VOICE_MEMOS_DOMAIN, f"Recordings/{OLD}")})
+    audio = VoiceMemoExtractor().audio(backup)
+    assert audio.fetch(2) == (None, "no_space")
+
+
 def test_a_whole_save_asks_the_manifest_a_fixed_number_of_times(tmp_path):
     rows = [{"Z_PK": pk, "ZUNIQUEID": f"{pk:08X}-1111-4222-8333-444455556666", "ZDATE": float(pk),
              "ZPATH": f"20250101 0000{pk:02d}-{pk:08X}.m4a", "ZFLAGS": 0x4} for pk in range(1, 41)]
