@@ -273,6 +273,9 @@ class NoteExtractor:
 
         Each note has ``is_deleted``: True for one in the iPhone's Recently
         Deleted folder, which the iPhone's Notes app keeps apart from the others.
+        Each note also has ``is_locked``: True for one locked in Notes with a
+        password or the passcode. Its title is listed, but its text is encrypted,
+        so its body is empty.
         """
         notes = self._notestore_notes(backup)
         legacy = []
@@ -340,6 +343,7 @@ class NoteExtractor:
                     "modified": apple_to_iso(row["modification_date"]),
                     "shared_with": [],
                     "is_deleted": False,
+                    "is_locked": False,
                 })
 
             conn.close()
@@ -378,11 +382,12 @@ class NoteExtractor:
                 notes.append({
                     "note_id": row["Z_PK"],
                     "title": row["title"] or "Untitled",
-                    "body": html_to_text(content or "")[:20000],
+                    "body": html_to_text(content or ""),
                     "created": apple_to_iso(row["created"]),
                     "modified": apple_to_iso(row["modified"]),
                     "shared_with": [],
                     "is_deleted": False,
+                    "is_locked": False,
                 })
         except sqlite3.Error:
             pass
@@ -414,6 +419,9 @@ class NoteExtractor:
             if "ZMARKEDFORDELETION" in columns:
                 deleted_if.append("n.ZMARKEDFORDELETION = 1")
             deleted = f"COALESCE({' OR '.join(deleted_if)}, 0)" if deleted_if else "0"
+            # A note locked in Notes (iOS 9.3+) keeps its title, but its text is encrypted with
+            # the note's password (or, since iOS 16, the iPhone's passcode), so a backup can't show it
+            locked = "COALESCE(n.ZISPASSWORDPROTECTED, 0)" if "ZISPASSWORDPROTECTED" in columns else "0"
             own_records = frozenset()
             if share_column and "ZUSERRECORDNAME" in columns:
                 own_records = frozenset(
@@ -438,7 +446,8 @@ class NoteExtractor:
                     nd.ZDATA AS body_data,
                     {note_share} AS note_share,
                     {folder_share} AS folder_share,
-                    {deleted} AS deleted
+                    {deleted} AS deleted,
+                    {locked} AS locked
                 FROM ZICCLOUDSYNCINGOBJECT n
                 LEFT JOIN ZICNOTEDATA nd ON nd.ZNOTE = n.Z_PK
                 {folder_join}
@@ -447,8 +456,9 @@ class NoteExtractor:
             """).fetchall()
 
             for row in rows:
-                body = row["snippet"] or ""
-                if row["body_data"]:
+                is_locked = bool(row["locked"])
+                body = "" if is_locked else row["snippet"] or ""
+                if row["body_data"] and not is_locked:
                     data = row["body_data"]
                     idx = data.find(b'\x1f\x8b\x08')
                     if idx != -1:
@@ -471,11 +481,14 @@ class NoteExtractor:
                 notes.append({
                     "note_id": row["Z_PK"],
                     "title": row["title"] or "Untitled",
-                    "body": body[:20000],
+                    # The whole text: a cut at 20,000 characters lost the end of long notes from
+                    # every save without a word (in-app report OE-286)
+                    "body": body,
                     "created": apple_to_iso(row["created"]),
                     "modified": apple_to_iso(row["modified"]),
                     "shared_with": shared_with,
                     "is_deleted": bool(row["deleted"]),
+                    "is_locked": is_locked,
                 })
 
             conn.close()
