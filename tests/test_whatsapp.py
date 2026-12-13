@@ -508,7 +508,8 @@ class TestSearch:
     def test_text_and_captions(self, store):
         wa = WhatsAppExtractor()
         hits = wa.search_messages(store.backup, "riley", CONTACTS)["results"]
-        assert [(h["message_id"], h["sender"], h["chat_id"]) for h in hits] == [(12, "Riley Sample", 1)]
+        assert [(h["message_id"], h["sender"], h["sender_handle"], h["chat_id"]) for h in hits] == [
+            (12, "Riley Sample", "+12025550101", 1)]
         caption = wa.search_messages(store.backup, "caption", CONTACTS)["results"]
         assert [(h["message_id"], h["text"], h["chat_name"]) for h in caption] == [(13, "Caption here", "Riley Sample")]
 
@@ -527,7 +528,8 @@ class TestSearch:
         wa = WhatsAppExtractor()
         hits = wa.search_messages(store.backup, "Hi", CONTACTS, chat_id=2)["results"]
         assert [h["message_id"] for h in hits] == [33]
-        assert set(hits[0]) == {"message_id", "text", "date", "is_from_me", "sender", "chat_id", "chat_name"}
+        assert set(hits[0]) == {"message_id", "text", "date", "is_from_me", "sender", "sender_handle", "chat_id",
+                                "chat_name"}
         assert wa.search_messages(store.backup, "  ", CONTACTS) == {"results": [], "query": "  "}
         recent = wa.search_messages(store.backup, "Hello", CONTACTS, date_from="2024-03-01T12:00:30+00:00")
         assert [h["message_id"] for h in recent["results"]] == [12]

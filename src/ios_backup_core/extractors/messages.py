@@ -96,6 +96,30 @@ def _group_event(item_type: int, action: int, actor: str, other: str,
     return message_type, words.format(actor=actor, other=other or "someone", title=title)
 
 
+def _own_address(row, schema: dict) -> str:
+    """The phone's own number or email a message was sent from, "" if sms.db
+    doesn't say.
+
+    destination_caller_id holds this phone's address in a message, the one
+    it went out from or came in to (an iOS 15 backup has the owner's number
+    there on every sent message). It isn't in every sms.db.
+    """
+    if not schema.get('has_destination_caller_id'):
+        return ""
+    value = row["destination_caller_id"]
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _sender_handle(row, handle: str, schema: dict) -> str:
+    """The number or email of whoever sent a message: the other person's
+    handle, or the phone's own address for a message sent from this phone.
+
+    Not the message's handle for one of mine: in a one-to-one chat that is
+    the person it went to.
+    """
+    return _own_address(row, schema) if row["is_from_me"] else handle
+
+
 def _attachment_not_in_backup() -> dict:
     """An attachment sms.db no longer has a record of, so no id, name or type."""
     return {
@@ -394,6 +418,8 @@ class MessageExtractor:
             if has_date_retracted:    select_parts.append('m.date_retracted')
             if schema.get('has_message_service'):
                 select_parts.append('m.service AS message_service')
+            if schema.get('has_destination_caller_id'):
+                select_parts.append('m.destination_caller_id')
             other_handle_join = "LEFT JOIN handle oh ON oh.ROWID = m.other_handle" if has_other_handle else ""
 
             date_clauses = []
@@ -648,7 +674,9 @@ class MessageExtractor:
                     "date": apple_to_iso(row["date"]),
                     "is_from_me": bool(row["is_from_me"]),
                     "sender": "me" if row["is_from_me"] else sender_name,
-                    "sender_handle": handle,
+                    # The sender's number or email; for one of mine, the
+                    # phone's own, or "" when sms.db doesn't say.
+                    "sender_handle": _sender_handle(row, handle, schema),
                     # How this one message went: "iMessage", "SMS" or "RCS".
                     # A conversation can mix them, so it can differ from the
                     # conversation's service. None when sms.db doesn't say.
@@ -703,17 +731,20 @@ class MessageExtractor:
             return {"results": [], "query": query}
 
         # Detect nanosecond timestamps for date conversion
-        self._schema(db_path, conn)
+        schema = self._schema(db_path, conn)
+        own_col = ("m.destination_caller_id" if schema.get('has_destination_caller_id')
+                   else "NULL AS destination_caller_id")
 
         results = []
         try:
-            sql = """
+            sql = f"""
                 SELECT
                     m.ROWID AS message_id,
                     m.text,
                     m.date,
                     m.is_from_me,
                     h.id AS handle_id_str,
+                    {own_col},
                     cmj.chat_id
                 FROM message m
                 LEFT JOIN handle h ON h.ROWID = m.handle_id
@@ -742,6 +773,7 @@ class MessageExtractor:
                     "date": apple_to_iso(row["date"]),
                     "is_from_me": bool(row["is_from_me"]),
                     "sender": "me" if row["is_from_me"] else (resolve_contact(handle, contacts) or handle),
+                    "sender_handle": _sender_handle(row, handle, schema),
                     "chat_id": row["chat_id"],
                 })
         except Exception:

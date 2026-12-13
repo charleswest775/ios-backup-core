@@ -1715,6 +1715,7 @@ class WhatsAppExtractor:
                     "date": msg["date"],
                     "is_from_me": msg["is_from_me"],
                     "sender": msg["sender"],
+                    "sender_handle": msg["sender_handle"],
                     "chat_id": chat["chat_id"],
                     "chat_name": chat["name"],
                 })
