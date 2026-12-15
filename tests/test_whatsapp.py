@@ -577,6 +577,7 @@ class TestEmptyStates:
         assert wa.has_whatsapp(backup) == {"has_whatsapp": False, "chats": 0, "messages": 0,
                                            "empty_reason": "not_in_backup"}
         assert wa.get_message_offset(backup, 1, 1) == {"offset": 0, "found": False}
+        assert wa.list_chat_media(backup, 1, CONTACTS) == {"items": [], "total": 0, "empty_reason": "not_in_backup"}
         assert "error" in wa.get_attachment(backup, 1)
 
     def test_listed_but_unreadable_is_an_error(self):
@@ -586,6 +587,7 @@ class TestEmptyStates:
         assert result["conversations"] == [] and "empty_reason" not in result
         assert "could not be read" in result["error"]
         assert wa.has_whatsapp(backup)["error"] == result["error"]
+        assert wa.list_chat_media(backup, 1, CONTACTS)["error"] == result["error"]
 
     def test_not_a_database_is_an_error(self, tmp_path):
         bad = tmp_path / "ChatStorage.sqlite"
@@ -865,6 +867,61 @@ class TestMessageTypes:
         assert wa.search_messages(backup, "e", CONTACTS, limit=0)["results"] == []
         assert wa.search_messages(backup, "e", CONTACTS, limit=None)["results"] == hits
         assert [h["message_id"] for h in wa.search_messages(backup, "quarterly", CONTACTS)["results"]] == [6]
+
+
+class TestChatMedia:
+    """list_chat_media: every file a chat shows, newest first, as get_messages gives each."""
+
+    def test_every_file_newest_first(self, kinds):
+        backup, _ = kinds
+        items = WhatsAppExtractor().list_chat_media(backup, 1, CONTACTS)
+        assert items["total"] == len(items["items"])
+        assert [(i["message_id"], i["message_type"]) for i in items["items"]] == [
+            (26, "image"), (14, "video"), (13, "video"), (11, "view_once"), (10, "sticker"),
+            (7, "gif"), (6, "document"), (2, "audio"), (1, "video"),
+        ]
+
+    def test_the_same_files_as_get_messages_shows(self, kinds):
+        backup, chats = kinds
+        page = sorted(chats[1].values(), key=lambda m: m["sort"], reverse=True)
+        shown = [(m["message_id"], a) for m in page for a in m["attachments"]]
+        items = WhatsAppExtractor().list_chat_media(backup, 1, CONTACTS)["items"]
+        assert [(i["message_id"], i["attachment"]) for i in items] == shown
+        for item in items:
+            message = chats[1][item["message_id"]]
+            assert {k: item[k] for k in ("date", "is_from_me", "sender", "sender_handle", "message_type", "text")} == {
+                k: message[k] for k in ("date", "is_from_me", "sender", "sender_handle", "message_type", "text")}
+
+    def test_captions_names_and_files_not_in_the_backup(self, kinds):
+        backup, _ = kinds
+        items = {i["message_id"]: i for i in WhatsAppExtractor().list_chat_media(backup, 1, CONTACTS)["items"]}
+        assert items[26]["text"] == "Look at\nthis view"
+        assert (items[6]["attachment"]["transfer_name"], items[6]["text"]) == ("Quarterly report.pdf", "")
+        assert (items[1]["attachment"]["available"], items[1]["sender"]) == (True, "Riley Sample")
+        assert (items[13]["attachment"]["available"], items[13]["attachment"]["missing_reason"]) == (False, "not_downloaded")
+
+    def test_dates_keep_the_files_sent_between_them(self, kinds):
+        backup, _ = kinds
+        result = WhatsAppExtractor().list_chat_media(backup, 1, CONTACTS, date_from=_iso_utc(T0 + 6), date_to=_iso_utc(T0 + 13))
+        assert [i["message_id"] for i in result["items"]] == [13, 11, 10, 7, 6]
+
+    def test_only_this_chats_files(self, kinds):
+        backup, _ = kinds
+        wa = WhatsAppExtractor()
+        assert wa.list_chat_media(backup, 2, CONTACTS) == {"items": [], "total": 0}
+        assert wa.list_chat_media(backup, 99, CONTACTS) == {"items": [], "total": 0}
+        assert wa.list_chat_media(backup, "not a chat", CONTACTS) == {"items": [], "total": 0}
+
+    def test_in_the_standard_chat(self, store):
+        items = WhatsAppExtractor().list_chat_media(store.backup, 1, CONTACTS)["items"]
+        # The calls, locations and replies' quote rows have media rows too, but no files
+        assert [(i["message_id"], i["attachment"]["available"]) for i in items] == [(21, False), (13, True)]
+        assert items[0]["is_from_me"] is True and items[0]["attachment"]["missing_reason"] == "not_in_backup"
+        assert items[1]["text"] == "Caption here"
+
+
+def _iso_utc(apple_seconds: float) -> str:
+    return datetime.fromtimestamp(apple_seconds + 978307200, tz=timezone.utc).isoformat()
 
 
 # ── names ────────────────────────────────────────────────────────────────────

@@ -711,6 +711,177 @@ class MessageExtractor:
             "limit": limit,
         }
 
+    def list_chat_media(
+        self,
+        backup,
+        chat_id: int,
+        contacts: dict,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+    ) -> dict:
+        """Every file sent in one conversation, newest first: ``{"items", "total"}``.
+
+        For showing a chat's photos, videos, voice messages and documents
+        together. One item per file, in the order the conversation reads
+        backwards (get_messages' order: date, then ROWID), a message's own
+        files in the order they were added. Each item is::
+
+            {"message_id", "date", "is_from_me", "sender", "sender_handle",
+             "message_type", "attachment"}
+
+        where ``attachment`` has get_messages' attachment keys and
+        ``message_type`` is "audio" for a voice message, else "attachment".
+        A file whose record iOS removed while keeping its message is an
+        attachment with no id and ``available`` False, as get_messages gives
+        it. Left out, as get_messages leaves them out or shows them as
+        something else: an iMessage app's own data
+        (.pluginPayloadAttachment), a shared location, a group change (a new
+        group photo), and tapbacks. ``date_from``/``date_to`` (ISO,
+        inclusive) keep the files sent between them.
+        """
+        db_path = self._get_sms_db(backup)
+        if not db_path:
+            return {"items": [], "total": 0, "error": "sms.db not found"}
+        conn = self._get_conn(db_path, backup)
+        if is_legacy_sms_db(conn):
+            return {"items": [], "total": 0, "error": LEGACY_SMS_DB_MESSAGE, "empty_reason": "unsupported_format"}
+        schema = self._schema(db_path, conn)
+
+        columns = [
+            "m.ROWID AS message_id",
+            "m.text",
+            "m.date",
+            "m.is_from_me",
+            "h.id AS handle_id_str",
+            "h.uncanonicalized_id" if schema['has_uncanonicalized'] else "NULL AS uncanonicalized_id",
+            "m.is_audio_message" if schema['has_audio_message'] else "0 AS is_audio_message",
+            "m.balloon_bundle_id" if schema['has_balloon_bundle_id'] else "NULL AS balloon_bundle_id",
+            "m.item_type" if schema['has_item_type'] else "0 AS item_type",
+            ("m.associated_message_type" if schema['has_associated_type']
+             else "NULL AS associated_message_type"),
+            ("m.destination_caller_id" if schema.get('has_destination_caller_id')
+             else "NULL AS destination_caller_id"),
+        ]
+        date_sql, date_params = apple_date_range_sql("m.date", date_from, date_to)
+        in_chat = "cmj.chat_id = ?" + (f" AND {date_sql}" if date_sql else "")
+        params = [chat_id, *date_params]
+        message_from = f"""
+            FROM chat_message_join cmj
+            JOIN message m ON m.ROWID = cmj.message_id
+            LEFT JOIN handle h ON h.ROWID = m.handle_id
+        """
+        transfer_name_col = "a.transfer_name" if schema['has_transfer_name'] else "NULL"
+        total_bytes_col = "a.total_bytes" if schema['has_total_bytes'] else "NULL"
+        with_files = conn.execute(f"""
+            SELECT {', '.join(columns)},
+                   a.ROWID AS attachment_id,
+                   a.filename,
+                   a.mime_type,
+                   {transfer_name_col} AS transfer_name,
+                   {total_bytes_col} AS total_bytes
+            {message_from}
+            JOIN message_attachment_join maj ON maj.message_id = m.ROWID
+            JOIN attachment a ON a.ROWID = maj.attachment_id
+            WHERE {in_chat}
+        """, params).fetchall()
+
+        # A message whose files' records are gone: no join rows, and nothing
+        # in its attributedBody but the files' placeholders (file_placeholders).
+        # The blob must name a file transfer, which the SQL checks first so
+        # only those few bodies are read.
+        gone = []
+        if schema['has_attributed_body']:
+            unsent_columns = [
+                "m.message_summary_info" if schema['has_summary_info'] else "NULL AS message_summary_info",
+                "m.date_retracted" if schema['has_date_retracted'] else "NULL AS date_retracted",
+            ]
+            gone = conn.execute(f"""
+                SELECT {', '.join(columns + unsent_columns)}, m.attributedBody
+                {message_from}
+                WHERE {in_chat}
+                  AND m.attributedBody IS NOT NULL
+                  AND instr(m.attributedBody, ?) > 0
+                  AND NOT EXISTS (SELECT 1 FROM message_attachment_join maj
+                                  JOIN attachment a ON a.ROWID = maj.attachment_id
+                                  WHERE maj.message_id = m.ROWID
+                                    AND COALESCE(a.filename, '') NOT LIKE '%.pluginPayloadAttachment'
+                                    AND COALESCE({transfer_name_col}, '') NOT LIKE '%.pluginPayloadAttachment')
+            """, [*params, b"__kIMFileTransferGUIDAttributeName"]).fetchall()
+
+        chat_contact_name = ""
+        first = conn.execute("""
+            SELECT h.id FROM handle h
+            INNER JOIN chat_handle_join chj ON chj.handle_id = h.ROWID
+            WHERE chj.chat_id = ?
+            LIMIT 1
+        """, (chat_id,)).fetchone()
+        if first:
+            chat_contact_name = resolve_contact(first[0], contacts) or first[0]
+
+        def shown(row) -> bool:
+            """Whether get_messages shows this message as itself, with its files."""
+            if row["associated_message_type"] not in (None, 0):
+                return False  # a tapback
+            if (row["item_type"] or 0) != 0:
+                return False  # a group change or other event: its picture isn't something sent
+            return _type_from_bundle_id(row["balloon_bundle_id"]) != "location"
+
+        def item(row, attachment: dict) -> dict:
+            handle = row["handle_id_str"] or ""
+            if row["is_from_me"]:
+                sender = "me"
+            else:
+                sender = (
+                    (resolve_contact(handle, contacts) if handle else "")
+                    or (resolve_contact(row["uncanonicalized_id"], contacts) if row["uncanonicalized_id"] else "")
+                    or handle
+                    or chat_contact_name
+                )
+            return {
+                "message_id": row["message_id"],
+                "date": apple_to_iso(row["date"]),
+                "is_from_me": bool(row["is_from_me"]),
+                "sender": sender,
+                "sender_handle": _sender_handle(row, handle, schema),
+                "message_type": "audio" if row["is_audio_message"] else "attachment",
+                "attachment": attachment,
+            }
+
+        found: list[tuple] = []  # (date, message ROWID, attachment order, item)
+        seen: set = set()
+        for row in with_files:
+            name = row["transfer_name"] or ""
+            filename = row["filename"] or ""
+            if name.endswith('.pluginPayloadAttachment') or filename.endswith('.pluginPayloadAttachment'):
+                continue
+            key = (row["message_id"], row["attachment_id"])
+            if key in seen or not shown(row):
+                continue
+            seen.add(key)
+            found.append((row["date"], row["message_id"], row["attachment_id"], item(row, {
+                "attachment_id": row["attachment_id"],
+                "filename": filename,
+                "mime_type": row["mime_type"],
+                "transfer_name": name,
+                "total_bytes": row["total_bytes"],
+            })))
+        for row in gone:
+            if not shown(row) or row["is_audio_message"] or row["balloon_bundle_id"]:
+                continue
+            if row["text"] and clean_message_text(row["text"]):
+                continue
+            if _summary_info(row["message_summary_info"]).get("rp") or row["date_retracted"]:
+                continue  # unsent: get_messages says so, with no files
+            for n in range(file_placeholders(row["attributedBody"])):
+                found.append((row["date"], row["message_id"], n, item(row, _attachment_not_in_backup())))
+
+        # Newest first, like get_messages' pages (a missing date is the oldest);
+        # a message's own files in the order they were added
+        found.sort(key=lambda f: f[2])
+        found.sort(key=lambda f: (f[0] is not None, f[0] or 0, f[1]), reverse=True)
+        items = [f[3] for f in found]
+        return {"items": items, "total": len(items)}
+
     def search_messages(
         self,
         backup,
