@@ -1620,6 +1620,80 @@ class WhatsAppExtractor:
             "limit": limit,
         }
 
+    def list_chat_media(self, backup, chat_id: int, contacts: dict,
+                        date_from: str | None = None, date_to: str | None = None) -> dict:
+        """Every file sent in one chat, newest first: ``{"items", "total"}``.
+
+        Shaped like MessageExtractor.list_chat_media, for showing a chat's
+        photos, videos, voice messages and documents together: one item per
+        message that get_messages shows with a file, in get_messages' order
+        read backwards (ZSORT, then Z_PK). Each item is ``{"message_id",
+        "date", "is_from_me", "sender", "sender_handle", "message_type",
+        "text", "attachment"}``: ``message_type`` is get_messages' ("image",
+        "video", "gif", "audio", "document", "sticker", "view_once"), ``text``
+        the caption, and ``attachment`` get_messages' attachment, ``available``
+        and ``missing_reason`` included. ``date_from``/``date_to`` (ISO,
+        inclusive) as in get_messages.
+        """
+        empty = {"items": [], "total": 0}
+        chat_id = _int(chat_id)
+        if chat_id is None:
+            return empty
+        conn, schema, info = self._open(backup)
+        if conn is None:
+            return {**empty, **info}
+        try:
+            chat_row = self._chat_by_id(conn, schema, chat_id)
+            if chat_row is None or not schema.has("ZWAMESSAGE", "ZMEDIAITEM"):
+                return empty
+            ctx = self._context(backup, conn, schema, info)
+            cache: dict = {}
+            chat = self._chat_info(chat_row, ctx, contacts, cache)
+
+            # What get_messages builds with an attachment: any message with a
+            # media row, except the kinds it shows as something else.
+            not_files = (*SYSTEM_TYPES, CALL, LOCATION, CONTACT, DELETED)
+            where = [
+                "m.ZCHATSESSION = ?",
+                "m.ZMEDIAITEM IS NOT NULL",
+                f"COALESCE(m.ZMESSAGETYPE, -1) NOT IN ({','.join('?' * len(not_files))})",
+            ]
+            params: list = [chat_id, *not_files]
+            start = iso_to_apple(date_from, nanoseconds=False) if date_from else None
+            end = iso_to_apple(date_to, nanoseconds=False) if date_to else None
+            if start is not None:
+                where.append("m.ZMESSAGEDATE >= ?")
+                params.append(start)
+            if end is not None:
+                where.append("m.ZMESSAGEDATE <= ?")
+                params.append(end)
+            sort = schema.sort_key
+            rows = conn.execute(
+                f"{_message_select(schema)} WHERE {' AND '.join(where)} ORDER BY m.{sort} DESC, m.Z_PK DESC",
+                params,
+            ).fetchall()
+            items = []
+            for row in rows:
+                message = self._build(row, chat, backup, ctx, contacts, cache, {}, {})
+                for attachment in message["attachments"]:
+                    items.append({
+                        "message_id": message["message_id"],
+                        "date": message["date"],
+                        "is_from_me": message["is_from_me"],
+                        "sender": message["sender"],
+                        "sender_handle": message["sender_handle"],
+                        "message_type": message["message_type"],
+                        "text": message["text"],
+                        "attachment": attachment,
+                    })
+        except _READ_ERRORS as e:
+            print(f"[whatsapp] list_chat_media failed: {e}", file=sys.stderr, flush=True)
+            traceback.print_exc()
+            return {**empty, "error": UNREADABLE}
+        finally:
+            conn.close()
+        return {"items": items, "total": len(items)}
+
     def get_message_offset(self, backup, chat_id: int, message_id: int) -> dict:
         """How many messages are newer than ``message_id`` in its chat, for opening a page around it."""
         chat_id, message_id = _int(chat_id), _int(message_id)
