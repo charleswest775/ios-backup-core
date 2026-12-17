@@ -121,6 +121,15 @@ class _Unplugged:
         os.rename(self.away, self.folder)
 
 
+def _let_go(backup) -> None:
+    """Close the backup's real Manifest.db connection, so its folder can be renamed on Windows.
+
+    Windows won't rename a folder with a file open in it. A drive that really goes
+    away goes whatever is open, so this is only for the rename standing in for it.
+    """
+    backup._close_manifest_conn()
+
+
 READS = {
     "list_conversations": lambda x, b: x.list_conversations(b, CONTACTS),
     "get_messages": lambda x, b: x.get_messages(b, CHAT, CONTACTS),
@@ -196,6 +205,7 @@ def test_a_read_as_the_drive_goes_fails_and_lets_go(backup, backup_dir):
     """
     expected = _fresh(READS["get_messages"], backup)
     db_path = backup.get_database(SMS_DB)
+    _let_go(backup)
     unplugged = _Unplugged(backup_dir)
 
     class _DriveGoing(_DeadConnection):
@@ -227,6 +237,7 @@ def test_while_the_folder_is_away_sms_db_isnt_found(backup, backup_dir):
     extractor = MessageExtractor()
     try:
         extractor._connections[backup.get_database(SMS_DB)] = _DeadConnection()
+        _let_go(backup)
         with _Unplugged(backup_dir):
             assert extractor.get_messages(backup, CHAT, CONTACTS)["error"] == "sms.db not found"
     finally:
@@ -321,9 +332,15 @@ def test_a_lookup_while_the_folder_is_away_is_not_remembered_as_missing(backup, 
     assert backup.get_file(PHOTO, "MediaDomain")
 
 
-def test_a_file_looked_for_while_the_folder_is_away_is_found_once_it_is_back(backup, backup_dir):
-    """Even with Manifest.db still answering (its pages were read before), the file isn't in the folder."""
+@pytest.mark.parametrize("manifest_open", [
+    False,
+    # Manifest.db still answers (its pages were read before), but the file isn't in the folder.
+    pytest.param(True, marks=pytest.mark.skipif(os.name == "nt", reason="Windows can't rename a folder with a file open in it")),
+])
+def test_a_file_looked_for_while_the_folder_is_away_is_found_once_it_is_back(backup, backup_dir, manifest_open):
     assert backup.get_file(SMS_DB)  # Manifest.db open and read
+    if not manifest_open:
+        _let_go(backup)
     with _Unplugged(backup_dir):
         assert backup.get_file(PHOTO, "MediaDomain") is None
     assert backup.get_file(PHOTO, "MediaDomain")
