@@ -18,7 +18,7 @@ import sqlite3
 from typing import Optional
 
 from ios_backup_core.contacts import resolve_contact
-from ios_backup_core.db import connect_readonly, get_database
+from ios_backup_core.db import connect_readonly, get_database, reopens_after_io_error
 from ios_backup_core.schema import detect_message_schema, is_legacy_sms_db
 from ios_backup_core.text import (
     _type_from_bundle_id,
@@ -138,7 +138,8 @@ class MessageExtractor:
     SMS_DB_PATH = "Library/SMS/sms.db"
 
     def __init__(self):
-        # Persistent SQLite connections keyed by db_path
+        # Persistent SQLite connections keyed by db_path. The methods that read
+        # them open them again after a drive dropout (reopens_after_io_error).
         self._connections: dict[str, sqlite3.Connection] = {}
         # Cache total message counts per (db_path, chat_id)
         self._count_cache: dict[tuple, int] = {}
@@ -175,7 +176,10 @@ class MessageExtractor:
         self._pragma_cache.clear()
         self._join_order_cache.clear()
         for conn in connections:
-            conn.close()
+            try:
+                conn.close()
+            except sqlite3.Error:  # one that lost its file (see reopens_after_io_error) may not close cleanly
+                pass
 
     def _schema(self, db_path: str, conn: sqlite3.Connection) -> dict:
         """sms.db's optional columns (see detect_message_schema), read once per database."""
@@ -222,6 +226,7 @@ class MessageExtractor:
             self._join_order_cache[key] = usable
         return self._join_order_cache[key]
 
+    @reopens_after_io_error
     def get_message_offset(self, backup, chat_id: int, message_id: int) -> dict:
         """Where one message sits in its conversation: ``{"offset", "found"}``.
 
@@ -254,6 +259,7 @@ class MessageExtractor:
             ).fetchone()[0]
         return {"offset": newer, "found": True}
 
+    @reopens_after_io_error
     def list_conversations(self, backup, contacts: dict) -> dict:
         """List all conversations with preview info."""
         db_path = self._get_sms_db(backup)
@@ -348,6 +354,7 @@ class MessageExtractor:
 
         return {"conversations": conversations}
 
+    @reopens_after_io_error
     def get_messages(
         self,
         backup,
@@ -711,6 +718,7 @@ class MessageExtractor:
             "limit": limit,
         }
 
+    @reopens_after_io_error
     def list_chat_media(
         self,
         backup,
@@ -882,6 +890,7 @@ class MessageExtractor:
         items = [f[3] for f in found]
         return {"items": items, "total": len(items)}
 
+    @reopens_after_io_error
     def search_messages(
         self,
         backup,

@@ -25,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional, Protocol, runtime_checkable
 
-from ios_backup_core.db import connect_readonly
+from ios_backup_core.db import connect_readonly, folder_reachable, is_io_error
 from ios_backup_core.legacy_crypto import LegacyEncryptedBackup, passphrase_key_without_dpsl
 from ios_backup_core.mbdb import MbdbError, build_files_db
 
@@ -244,6 +244,9 @@ class LocalBackupAccessor:
                 if source:
                     self._file_cache[cache_key] = source
                     return source
+            if not folder_reachable(self):
+                # Its drive is away (unplugged, asleep): no proof the file isn't there, so look again next time.
+                return None
 
         self._file_cache[cache_key] = None
         return None
@@ -571,19 +574,41 @@ class LocalBackupAccessor:
         except Exception:
             return None
 
+    def _close_manifest_conn(self) -> None:
+        conn, self._manifest_conn = self._manifest_conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:  # one that lost its file may not close cleanly
+                pass
+
     def _lookup_file_hash(self, relative_path: str, domain: str) -> Optional[str]:
-        conn = self._get_manifest_conn()
-        if not conn:
-            return None
-        try:
-            cursor = conn.execute(
-                "SELECT fileID FROM Files WHERE relativePath = ? AND domain = ?",
-                (relative_path, domain),
-            )
-            row = cursor.fetchone()
-            return row[0] if row else None
-        except Exception:
-            return None
+        """Manifest.db's fileID for a file, or None if it isn't listed or Manifest.db can't be read.
+
+        Manifest.db stays open between lookups. A connection that fails with
+        "disk I/O error" (the backup's drive dropped out) is closed: it would go
+        on failing once the drive is back (in-app report OE-337). While the
+        backup's folder is there, the lookup is then tried once more on a new one.
+        """
+        for attempt in (1, 2):
+            conn = self._get_manifest_conn()
+            if not conn:
+                return None
+            try:
+                row = conn.execute(
+                    "SELECT fileID FROM Files WHERE relativePath = ? AND domain = ?",
+                    (relative_path, domain),
+                ).fetchone()
+                return row[0] if row else None
+            except Exception as e:
+                if not is_io_error(e):
+                    return None
+                self._close_manifest_conn()
+                if attempt == 2 or not folder_reachable(self):
+                    return None
+                print(f"[backup] Manifest.db: {e}; looking up again on a new connection",
+                      file=sys.stderr, flush=True)
+        return None
 
 
 _SQLITE_COMPANIONS = ("-wal", "-shm", "-journal")
