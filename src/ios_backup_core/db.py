@@ -9,8 +9,10 @@ read-only folder ("unable to open database file"), and in a writable one it
 leaves new files in the backup.
 """
 
+import functools
 import os
 import sqlite3
+import sys
 from typing import Optional
 from urllib.parse import quote
 
@@ -62,6 +64,59 @@ def connect_readonly(db_path: str, backup=None, ignore_wal: bool = False) -> sql
                 conn.close()
             error = e
     raise error
+
+
+# SQLITE_IOERR. Its extended codes (SQLITE_IOERR_READ and the rest) keep it in their low byte.
+_SQLITE_IOERR = 10
+
+
+def is_io_error(error: BaseException) -> bool:
+    """Whether a SQLite error says the drive failed a read or write ("disk I/O error").
+
+    As when the drive a backup is on drops out: unplugged, asleep, a network
+    share gone. A connection that got one has lost its file, and goes on
+    failing with it even once the drive is back.
+    """
+    if not isinstance(error, sqlite3.OperationalError):
+        return False
+    code = getattr(error, "sqlite_errorcode", None)  # Python 3.11 and later
+    if isinstance(code, int) and code & 0xFF == _SQLITE_IOERR:
+        return True
+    return "disk i/o error" in str(error).lower()
+
+
+def folder_reachable(backup) -> bool:
+    """Whether the backup's folder is there now (True for an accessor that names none)."""
+    folder = getattr(backup, "backup_dir", None)
+    return not folder or os.path.isdir(folder)
+
+
+def reopens_after_io_error(method):
+    """Decorate a reading method ``(self, backup, ...)`` to open its databases again after a drive dropout.
+
+    For an object that keeps SQLite connections open between calls and closes
+    them all with ``self.close()``. When the drive a database is on goes away
+    for a moment, a query on its connection fails with "disk I/O error", and
+    goes on failing so once the drive is back, until it's opened again (in-app
+    report OE-337: a backup on another drive, on Windows). On that error the
+    connections are closed, so none is used again. Then, if the backup's
+    folder is there, the method runs once more, on new connections. If the
+    folder isn't there, or it fails again, the error is raised.
+    """
+    @functools.wraps(method)
+    def wrapper(self, backup, *args, **kwargs):
+        for attempt in (1, 2):
+            try:
+                return method(self, backup, *args, **kwargs)
+            except sqlite3.OperationalError as e:
+                if not is_io_error(e):
+                    raise
+                self.close()
+                if attempt == 2 or not folder_reachable(backup):
+                    raise
+                print(f"[db] {method.__name__}: {e}; reading again on new connections",
+                      file=sys.stderr, flush=True)
+    return wrapper
 
 
 def _file_uri(path: str) -> str:
