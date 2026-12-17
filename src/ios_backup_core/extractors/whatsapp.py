@@ -34,6 +34,10 @@ The things that are easy to get wrong:
   _MediaFiles). The file list behind that is read once per open backup.
 - ZPARTNERNAME and the other name columns can hold encoded bytes ("+QAC=")
   instead of a name. Those are never shown (_name).
+- Groups address members by LID ("<digits>@lid"), not phone number, from
+  WhatsApp 2.23. LID.sqlite pairs LIDs with numbers: in ZWAPHONENUMBERLIDPAIR
+  up to 2.24, in ZWAZACCOUNT from 2.25 (_load_lids). LID digits are never a
+  phone number.
 
 Methods return plain dicts shaped like MessageExtractor's, with extra keys for
 what WhatsApp has and Messages doesn't (quotes, reactions, calls, locations).
@@ -235,6 +239,22 @@ def _bare_digits(value) -> str | None:
         return None
     user, _ = _split_jid(str(value))
     return user if user.isdigit() else None
+
+
+def _lid_digits(value) -> str | None:
+    """Digits of a LID stored bare ("880…") or as a JID ("880…@lid"); None for anything else."""
+    if value is None:
+        return None
+    user, server = _split_jid(str(value))
+    return user if user.isdigit() and server in ("", "lid") else None
+
+
+def _phone_digits(value) -> str | None:
+    """Digits of a phone number stored bare, with a "+" or as a phone JID; None for anything else."""
+    if value is None:
+        return None
+    user, server = _split_jid(str(value).strip().removeprefix("+"))
+    return user if user.isdigit() and server in ("", *_PHONE_SERVERS) else None
 
 
 def _is_status_jid(jid) -> bool:
@@ -807,28 +827,61 @@ class WhatsAppExtractor:
             return None
 
     def _load_lids(self, backup, ctx: _Context) -> None:
+        """LID -> phone number pairs and LID names from LID.sqlite.
+
+        WhatsApp 2.23 and 2.24 keep the pairs in ZWAPHONENUMBERLIDPAIR (the LID as
+        bare digits). From WhatsApp 2.25 the same file keeps them in ZWAZACCOUNT
+        instead (ZIDENTIFIER "<digits>@lid", ZPHONENUMBER), and the older table is
+        empty, so without it every group member addressed by LID is unnamed
+        (in-app report OE-336; the split by version is iLEAPP's, from 11 test
+        images: WhatsApp 23.8 to 24.17 held rows only in the pairs table, 25.26
+        to 26.28 only in ZWAZACCOUNT).
+        """
         conn = self._side_db(backup, LID_DB)
         if conn is None:
             return
         try:
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-            if "ZWAPHONENUMBERLIDPAIR" in tables:
-                cols = {r[1] for r in conn.execute("PRAGMA table_info(ZWAPHONENUMBERLIDPAIR)")}
-                if {"ZLID", "ZPHONENUMBER"} <= cols:
-                    order = "ORDER BY ZTIMESTAMP" if "ZTIMESTAMP" in cols else ""
-                    for row in conn.execute(f"SELECT ZLID, ZPHONENUMBER FROM ZWAPHONENUMBERLIDPAIR {order}"):
-                        lid, phone = _bare_digits(row[0]), _bare_digits(row[1])
-                        if lid and phone:
-                            ctx.lid_to_phone[lid] = phone  # the latest pairing wins
-            if "ZWALIDPROPERTIES" in tables:
-                cols = {r[1] for r in conn.execute("PRAGMA table_info(ZWALIDPROPERTIES)")}
-                if {"ZLID", "ZDISPLAYNAME"} <= cols:
-                    for row in conn.execute("SELECT ZLID, ZDISPLAYNAME FROM ZWALIDPROPERTIES"):
-                        lid, name = _bare_digits(row[0]), _name(row[1])
-                        if lid and name:
-                            ctx.lid_names[lid] = name
         except sqlite3.Error as e:
             print(f"[whatsapp] could not read {LID_DB}: {e}", file=sys.stderr, flush=True)
+            conn.close()
+            return
+
+        def columns(table):
+            return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")} if table in tables else set()
+
+        def phone_number_lid_pairs():
+            cols = columns("ZWAPHONENUMBERLIDPAIR")
+            if {"ZLID", "ZPHONENUMBER"} <= cols:
+                order = "ORDER BY ZTIMESTAMP" if "ZTIMESTAMP" in cols else ""
+                for row in conn.execute(f"SELECT ZLID, ZPHONENUMBER FROM ZWAPHONENUMBERLIDPAIR {order}"):
+                    lid, phone = _bare_digits(row[0]), _bare_digits(row[1])
+                    if lid and phone:
+                        ctx.lid_to_phone[lid] = phone  # the latest pairing wins
+
+        def accounts():
+            # One row per LID (ZIDENTIFIER is unique). The newer table: it wins over the pairs.
+            if {"ZIDENTIFIER", "ZPHONENUMBER"} <= columns("ZWAZACCOUNT"):
+                for row in conn.execute("SELECT ZIDENTIFIER, ZPHONENUMBER FROM ZWAZACCOUNT"):
+                    lid, phone = _lid_digits(row[0]), _phone_digits(row[1])
+                    if lid and phone:
+                        ctx.lid_to_phone[lid] = phone
+
+        def lid_properties():
+            if {"ZLID", "ZDISPLAYNAME"} <= columns("ZWALIDPROPERTIES"):
+                for row in conn.execute("SELECT ZLID, ZDISPLAYNAME FROM ZWALIDPROPERTIES"):
+                    lid, name = _bare_digits(row[0]), _name(row[1])
+                    if lid and name:
+                        ctx.lid_names[lid] = name
+
+        # One table failing (a damaged page) must not take the others with it.
+        try:
+            for source in (phone_number_lid_pairs, accounts, lid_properties):
+                try:
+                    source()
+                except sqlite3.Error as e:
+                    print(f"[whatsapp] could not read {source.__name__} from {LID_DB}: {e}",
+                          file=sys.stderr, flush=True)
         finally:
             conn.close()
 
@@ -845,6 +898,21 @@ class WhatsAppExtractor:
                     digits, name = _bare_digits(row[0]), _clean_name(row[1])
                     if digits and name and not _phone_like(name):
                         ctx.contacts_v2.setdefault(digits, name)
+            # Newer versions also give an address book contact's LID (ZLID). A second
+            # source of LID -> number pairs, after LID.sqlite's, and of names for
+            # LIDs nothing pairs with a number.
+            if "ZLID" in cols:
+                select = ", ".join(c for c in ("ZLID", "ZWHATSAPPID", "ZFULLNAME") if c in cols)
+                for row in conn.execute(f"SELECT {select} FROM ZWAADDRESSBOOKCONTACT WHERE ZLID IS NOT NULL"):
+                    lid = _lid_digits(row["ZLID"])
+                    if not lid:
+                        continue
+                    phone = _phone_digits(row["ZWHATSAPPID"]) if "ZWHATSAPPID" in cols else None
+                    if phone:
+                        ctx.lid_to_phone.setdefault(lid, phone)
+                    name = _clean_name(row["ZFULLNAME"]) if "ZFULLNAME" in cols else ""
+                    if name and not _phone_like(name):
+                        ctx.lid_names.setdefault(lid, name)
         except sqlite3.Error as e:
             print(f"[whatsapp] could not read {CONTACTS_DB}: {e}", file=sys.stderr, flush=True)
         finally:
