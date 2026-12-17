@@ -29,6 +29,7 @@ from backupgen.container import BackupWriter, Device  # noqa: E402
 from backupgen.sqlitegen import build  # noqa: E402
 from tests.test_read_only_backup import _read_only, _snapshot  # noqa: E402
 from ios_backup_core.backup import BackupReader, open_local_backup  # noqa: E402
+import ios_backup_core.extractors.whatsapp as whatsapp_module  # noqa: E402
 from ios_backup_core.extractors.whatsapp import SHARED_DOMAIN, WhatsAppExtractor  # noqa: E402
 from ios_backup_core.protobuf import (  # noqa: E402
     ProtobufError,
@@ -500,6 +501,104 @@ class TestOwnerAndLids:
         assert m[11]["sender_handle"] == "+12025550100"
         group = by_id(all_messages(latest, 2))
         assert group[31]["event_text"] == "You created the group"
+
+
+def _accounts_store(tmp_path, *accounts):
+    """The standard store as WhatsApp 2.25+ lays out LID.sqlite: pairs only in ZWAZACCOUNT.
+
+    ``accounts`` are (ZIDENTIFIER, ZPHONENUMBER) rows. ZWAPHONENUMBERLIDPAIR is
+    emptied, as it is on those versions (in-app report OE-336: every group member
+    was "Unknown member").
+    """
+    version = next(v for v in VERSIONS if has_schema(v, "LID.sqlite")
+                   and "ZWAZACCOUNT" in (SCHEMAS_DIR / f"ios-{v}" / "LID.sqlite.json").read_text())
+    store = Store(tmp_path, version)
+    statements = ["DELETE FROM ZWAPHONENUMBERLIDPAIR"]
+    statements += [f"INSERT INTO ZWAZACCOUNT (Z_PK, Z_ENT, ZIDENTIFIER, ZPHONENUMBER) VALUES ({n}, 5, '{ident}', '{phone}')"
+                   for n, (ident, phone) in enumerate(accounts, 1)]
+    _update(store, *statements, db="LID.sqlite")
+    return store
+
+
+class TestLidAccounts:
+    """WhatsApp 2.25+ keeps LID -> number pairs in LID.sqlite's ZWAZACCOUNT (OE-336)."""
+
+    @pytest.mark.parametrize("phone", [CASEY, "+" + CASEY, jid(CASEY)])
+    def test_group_members_are_named_from_accounts(self, tmp_path, phone):
+        store = _accounts_store(tmp_path, (f"{CASEY_LID}@lid", phone), (f"{OWNER_LID_OLD}@lid", OWNER))
+        m = by_id(all_messages(store, 2))
+        assert (m[33]["sender"], m[33]["sender_handle"]) == ("Casey", "+12025550102")
+        assert m[32]["event_text"] == "Casey was added"
+        _update(store, f"UPDATE ZWAMESSAGE SET ZFROMJID = '{OWNER_LID_OLD}@lid' WHERE Z_PK = 34")
+        assert by_id(WhatsAppExtractor().get_messages(store.backup, 2, CONTACTS, limit=100)["messages"])[34]["sender"] == "You"
+
+    def test_without_accounts_the_members_are_unknown(self, tmp_path):
+        store = _accounts_store(tmp_path)  # what OE-336 saw before ZWAZACCOUNT was read
+        assert by_id(all_messages(store, 2))[33]["sender"] == "Unknown member"
+
+    def test_address_book_names_the_number_an_account_gives(self, tmp_path):
+        store = _accounts_store(tmp_path, (f"{STRANGER_LID}@lid", RILEY))
+        convs = {c["chat_id"]: c for c in WhatsAppExtractor().list_conversations(store.backup, CONTACTS)["conversations"]}
+        assert (convs[7]["display_name"], convs[7]["handle"]) == ("Riley Sample", "+12025550101")
+        assert all_messages(store, 7)[0]["sender"] == "Riley Sample"
+
+    def test_accounts_win_over_older_pairs(self, tmp_path):
+        store = _accounts_store(tmp_path, (f"{CASEY_LID}@lid", RILEY))
+        _update(store, f"INSERT INTO ZWAPHONENUMBERLIDPAIR (Z_PK, Z_ENT, ZLID, ZPHONENUMBER, ZTIMESTAMP) "
+                       f"VALUES (1, 3, '{CASEY_LID}', '{CASEY}', 9.0)", db="LID.sqlite")
+        assert by_id(all_messages(store, 2))[33]["sender"] == "Riley Sample"
+
+    @pytest.mark.parametrize("ident, phone", [
+        (f"{CASEY_LID}@s.whatsapp.net", CASEY),  # not a LID
+        ("casey.example", CASEY),                # a username
+        (f"{CASEY_LID}@lid", f"{RILEY}@lid"),    # a LID is never a number
+        (f"{CASEY_LID}@lid", ""),
+    ])
+    def test_rows_that_arent_a_lid_and_a_number_are_skipped(self, tmp_path, ident, phone):
+        store = _accounts_store(tmp_path, (ident, phone))
+        assert by_id(all_messages(store, 2))[33]["sender"] == "Unknown member"
+
+    def test_a_table_that_fails_leaves_the_others(self, tmp_path, monkeypatch, capsys):
+        store = _accounts_store(tmp_path, (f"{CASEY_LID}@lid", CASEY))
+        _update(store, f"INSERT INTO ZWALIDPROPERTIES (Z_PK, Z_ENT, ZLID, ZDISPLAYNAME) VALUES (1, 1, '{CASEY_LID}', 'Casey By LID')",
+                db="LID.sqlite")
+
+        def damaged(value):
+            raise sqlite3.DatabaseError("database disk image is malformed")
+
+        monkeypatch.setattr(whatsapp_module, "_lid_digits", damaged)
+        assert by_id(all_messages(store, 2))[33]["sender"] == "Casey By LID"
+        assert "could not read accounts from LID.sqlite" in capsys.readouterr().err
+
+
+class TestContactsLids:
+    """Newer ContactsV2 address book rows carry the contact's LID (ZLID)."""
+
+    def _store(self, tmp_path, *rows):
+        version = next(v for v in VERSIONS if has_schema(v, "LID.sqlite") and has_schema(v, "ContactsV2.sqlite"))
+        store = Store(tmp_path, version)
+        _update(store, "DELETE FROM ZWAPHONENUMBERLIDPAIR", db="LID.sqlite")
+        _update(store, "ALTER TABLE ZWAADDRESSBOOKCONTACT ADD COLUMN ZLID VARCHAR", *rows, db="ContactsV2.sqlite")
+        return store
+
+    def test_a_contacts_lid_names_the_group_member(self, tmp_path):
+        store = self._store(tmp_path, f"UPDATE ZWAADDRESSBOOKCONTACT SET ZLID = '{CASEY_LID}@lid' WHERE Z_PK = 1")
+        m = by_id(all_messages(store, 2))
+        assert (m[33]["sender"], m[33]["sender_handle"]) == ("Casey Example", "+12025550102")
+
+    def test_a_contact_with_only_a_lid_gives_its_name(self, tmp_path):
+        store = self._store(tmp_path, "INSERT INTO ZWAADDRESSBOOKCONTACT (Z_PK, Z_ENT, ZLID, ZFULLNAME) "
+                                      f"VALUES (2, 1, '{STRANGER_LID}@lid', 'Sam From The Book')")
+        convs = {c["chat_id"]: c for c in WhatsAppExtractor().list_conversations(store.backup, CONTACTS)["conversations"]}
+        assert (convs[7]["display_name"], convs[7]["handle"]) == ("Sam From The Book", "")
+        assert all_messages(store, 7)[0]["sender"] == "Sam From The Book"
+
+    def test_lid_sqlite_pairs_come_first(self, tmp_path):
+        store = self._store(tmp_path, f"UPDATE ZWAADDRESSBOOKCONTACT SET ZLID = '{CASEY_LID}@lid', "
+                                      f"ZWHATSAPPID = '{jid(RILEY)}' WHERE Z_PK = 1")
+        _update(store, f"INSERT INTO ZWAPHONENUMBERLIDPAIR (Z_PK, Z_ENT, ZLID, ZPHONENUMBER, ZTIMESTAMP) "
+                       f"VALUES (1, 3, '{CASEY_LID}', '{CASEY}', 1.0)", db="LID.sqlite")
+        assert by_id(all_messages(store, 2))[33]["sender_handle"] == "+12025550102"
 
 
 # ── search, offsets, files ───────────────────────────────────────────────────
