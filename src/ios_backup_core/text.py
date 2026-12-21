@@ -19,12 +19,23 @@ _RE_UUID = re.compile(
     r'\$?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}',
     re.IGNORECASE,
 )
+# Both of these used to take time growing with the square of a run of the
+# characters they repeat when the run isn't followed by what they need: they
+# tried a match from every character of the run, and each read to its end.
+# A conversation can have a message that is mostly one long run (digits or hex
+# letters), and reading it held the engine for hours (in-app report OE-354).
+# Now a match starts only where a run starts (the lookbehinds), which finds the
+# same matches: one starting further into a run would need the same thing after
+# the run. A file name may also start right after the extension of one just
+# removed, where the scan of .sub() resumes. Python 3.10 has no possessive
+# quantifiers or atomic groups for this.
 _RE_MEDIA_FILE = re.compile(
+    r'(?:(?<![\d_A-Fa-f\-])|(?<=\.(?:jpeg|heic|heif|docx))|(?<=\.(?:jpg|png|gif|mov|mp4|m4a|caf|pdf|doc)))'
     r'[\d_A-Fa-f\-]+(\.fullsizerender)*\.(jpeg|jpg|heic|heif|png|gif|mov|mp4|m4a|caf|pdf|doc|docx)',
     re.IGNORECASE,
 )
 _RE_JUNK_START = re.compile(r'^[ \n"\uFFFD\uFFFC]+')
-_RE_JUNK_END = re.compile(r'[ \n"\uFFFD\uFFFC]+$')
+_RE_JUNK_END = re.compile(r'(?<![ \n"\uFFFD\uFFFC])[ \n"\uFFFD\uFFFC]+$')
 
 # ---------------------------------------------------------------------------
 # Bundle ID → message type mapping (authoritative column check first)
