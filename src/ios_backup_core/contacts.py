@@ -6,14 +6,116 @@ Merged from contacts.py (ContactResolver class) and calls.py
 instrumentation stripped — library should be silent.
 """
 
+import math
 import re
 import sqlite3
-from typing import TYPE_CHECKING
+from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING, Optional
 
 from ios_backup_core.db import connect_readonly, get_database
 
 if TYPE_CHECKING:
     from ios_backup_core.backup import BackupAccessor
+
+
+# ABMultiValue.property: what kind of value a row holds (AddressBook's ABPropertyID):
+# 3 phone numbers, 4 email addresses, 5 postal addresses.
+_ADDRESS = 5
+
+# The parts of a postal address, by their ABMultiValueEntryKey name (lowercased), and the
+# key list_contacts gives each. Every address has every key, "" where the card has none.
+_ADDRESS_PARTS = {
+    "street": "street",
+    "sublocality": "sub_locality",
+    "city": "city",
+    "subadministrativearea": "sub_administrative_area",
+    "state": "state",
+    "zip": "postal_code",
+    "country": "country",
+    "countrycode": "country_code",
+}
+
+_COCOA_EPOCH = datetime(2001, 1, 1, tzinfo=timezone.utc)
+# Contacts keeps a birthday saved without a year in 1604, as Calendar's Birthdays do.
+_UNKNOWN_YEAR = 1604
+# A birthday stored at local midnight east of UTC falls on the evening before in UTC.
+_EVENING_HOUR = 13
+
+
+def birthday_from_column(value) -> Optional[str]:
+    """ABPerson.Birthday as "YYYY-MM-DD", or "--MM-DD" (vCard's form) when the card has no year.
+
+    The column holds seconds since 2001-01-01 UTC, as text. Inferred, not yet seen in a
+    real backup: what time of day the date is kept at. Midnight and noon UTC both read as
+    that UTC day; a time from 13:00 UTC on can only be midnight east of UTC, so it is the
+    next day. Anything that isn't a number gives None.
+    """
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(seconds):
+        return None
+    try:
+        when = _COCOA_EPOCH + timedelta(seconds=seconds)
+        if when.hour >= _EVENING_HOUR:
+            when += timedelta(days=1)
+    except (OverflowError, ValueError):
+        return None
+    if when.year == _UNKNOWN_YEAR:
+        return f"--{when.month:02d}-{when.day:02d}"
+    return f"{when.year:04d}-{when.month:02d}-{when.day:02d}"
+
+
+def multivalue_label(label) -> str:
+    """A phone, email or address label as Contacts shows it: "_$!<Home>!$_" is "Home"."""
+    text = str(label or "").strip()
+    if text.startswith("_$!<") and text.endswith(">!$_"):
+        return text[4:-4]
+    return text
+
+
+def _address_key(name) -> str:
+    return re.sub(r"[^a-z]", "", str(name or "").lower())
+
+
+def read_addresses(conn: sqlite3.Connection) -> dict[int, list[dict]]:
+    """Every card's postal addresses, by ABPerson ROWID, in the order the card lists them.
+
+    An address is one ABMultiValue row (property 5) with no value of its own; its parts
+    (Street, City, State, ZIP, Country, ...) are ABMultiValueEntry rows. An address with
+    no parts filled in is left out. A database without those tables gives {}.
+    """
+    try:
+        rows = conn.execute("""
+            SELECT mv.UID AS uid, mv.record_id AS record_id, l.value AS label,
+                   k.value AS key, e.value AS value
+            FROM ABMultiValue mv
+            LEFT JOIN ABMultiValueLabel l ON l.ROWID = mv.label
+            LEFT JOIN ABMultiValueEntry e ON e.parent_id = mv.UID
+            LEFT JOIN ABMultiValueEntryKey k ON k.ROWID = e.key
+            WHERE mv.property = ?
+            ORDER BY mv.record_id, mv.identifier, mv.UID
+        """, (_ADDRESS,)).fetchall()
+    except sqlite3.Error:
+        return {}
+
+    by_uid: dict[int, tuple[int, dict]] = {}
+    for row in rows:
+        uid, record_id, label, key, value = (row[0], row[1], row[2], row[3], row[4])
+        if uid not in by_uid:
+            address = {"label": multivalue_label(label)}
+            address.update({part: "" for part in _ADDRESS_PARTS.values()})
+            by_uid[uid] = (record_id, address)
+        part = _ADDRESS_PARTS.get(_address_key(key))
+        if part and value is not None:
+            by_uid[uid][1][part] = str(value).strip()
+
+    addresses: dict[int, list[dict]] = {}
+    for record_id, address in by_uid.values():
+        if any(address[part] for part in _ADDRESS_PARTS.values()):
+            addresses.setdefault(record_id, []).append(address)
+    return addresses
 
 
 def normalize_phone(phone: str) -> str:
@@ -222,7 +324,13 @@ class ContactResolver:
         return contacts
 
     def list_contacts(self, backup) -> dict:
-        """Get full contact list with all details."""
+        """Get full contact list with all details.
+
+        Each card: names, organization, phones, emails, note, guid, ``birthday``
+        (birthday_from_column: "YYYY-MM-DD", "--MM-DD" without a year, or None) and
+        ``addresses`` (read_addresses: label plus street, sub_locality, city,
+        sub_administrative_area, state, postal_code, country, country_code).
+        """
         db_path = get_database(backup, self.ADDRESS_BOOK_PATH, domain="HomeDomain")
         if not db_path:
             return {"contacts": []}
@@ -234,12 +342,17 @@ class ContactResolver:
 
             # guid is the card's identifier, which Photos keeps (ZPERSON.ZPERSONURI) for a
             # person in its People album the user linked to the card.
-            has_guid = "guid" in {col[1] for col in conn.execute("PRAGMA table_info('ABPerson')")}
+            person_cols = {col[1] for col in conn.execute("PRAGMA table_info('ABPerson')")}
+            has_guid = "guid" in person_cols
+            has_birthday = "Birthday" in person_cols
             persons = conn.execute(f"""
-                SELECT ROWID, First, Last, Organization, Department, Note, {'guid' if has_guid else 'NULL'} AS guid
+                SELECT ROWID, First, Last, Organization, Department, Note,
+                       {'guid' if has_guid else 'NULL'} AS guid,
+                       {'Birthday' if has_birthday else 'NULL'} AS birthday
                 FROM ABPerson
                 ORDER BY First, Last
             """).fetchall()
+            addresses = read_addresses(conn)
 
             for person in persons:
                 pid = person["ROWID"]
@@ -272,6 +385,8 @@ class ContactResolver:
                     "emails": emails,
                     "note": person["Note"],
                     "guid": person["guid"],
+                    "birthday": birthday_from_column(person["birthday"]),
+                    "addresses": addresses.get(pid, []),
                 })
 
             conn.close()
