@@ -339,6 +339,7 @@ class LocalBackupAccessor:
         domain: Optional[str] = None,
         path_like: Optional[str] = None,
         domain_like: Optional[str] = None,
+        details: bool = False,
     ) -> list[dict]:
         """List files in the backup matching optional filters.
 
@@ -346,7 +347,14 @@ class LocalBackupAccessor:
         for reading every domain of one app in a single query. It isn't part of
         the BackupAccessor protocol: callers fall back to one ``domain`` at a time
         for an accessor that doesn't take it.
+
+        ``details`` leaves out folders and links, and gives each file ``size`` in
+        bytes, ``modified`` and ``created`` (Unix seconds), read from the
+        manifest's own record of it: None for what the record doesn't say. It
+        isn't part of the protocol either.
         """
+        if details:
+            return self._list_file_details(domain, path_like, domain_like)
         if self._encrypted and self._decrypted_backup:
             try:
                 query = "SELECT fileID, domain, relativePath FROM Files WHERE flags=1"
@@ -398,6 +406,44 @@ class LocalBackupAccessor:
             conn.close()
             return results
         except Exception:
+            return []
+
+    def _list_file_details(self, domain, path_like, domain_like) -> list[dict]:
+        query = "SELECT fileID, domain, relativePath, file{} FROM Files WHERE flags = 1"
+        params = []
+        for clause, value in (("domain = ?", domain), ("domain LIKE ?", domain_like),
+                              ("relativePath LIKE ?", path_like)):
+            if value:
+                query += f" AND {clause}"
+                params.append(value)
+
+        def read(run) -> list[dict]:
+            # A manifest built from an old backup's Manifest.mbdb has the size and date as columns instead
+            columns = {row[1] for row in run("PRAGMA table_info(Files)", ()).fetchall()}
+            built = {"size", "mtime"} <= columns
+            found = []
+            for row in run(query.format(", size, mtime" if built else ""), params).fetchall():
+                record = {"size": row[4], "modified": row[5], "created": None} if built else _file_details(row[3])
+                found.append({"hash": row[0], "domain": row[1], "path": row[2], **record})
+            return found
+
+        try:
+            if self._encrypted and self._decrypted_backup:
+                with self._decrypted_backup.manifest_db_cursor() as cur:
+                    def run(sql, values):
+                        cur.execute(sql, values)
+                        return cur
+                    return read(run)
+            manifest = self._get_manifest_db()
+            if not manifest:
+                return []
+            conn = connect_readonly(manifest, self)
+            try:
+                return read(conn.execute)
+            finally:
+                conn.close()
+        except Exception as e:
+            print(f"[backup.list_files] manifest query with details failed: {e}", file=sys.stderr, flush=True)
             return []
 
     def check_manifest(self) -> None:
@@ -622,6 +668,21 @@ class _Copy:
     size: int
     used: float  # time.monotonic() when last handed out
     transient: bool  # made inside transient_copies() and not handed out since outside it
+
+
+def _file_details(blob) -> dict:
+    """Size, modified and created from Manifest.db's record of a file (an archived MBFile)."""
+    details = {"size": None, "modified": None, "created": None}
+    try:
+        archive = plistlib.loads(bytes(blob))
+        record = archive["$objects"][archive["$top"]["root"].data]
+        for key, name in (("size", "Size"), ("modified", "LastModified"), ("created", "Birth")):
+            value = record.get(name)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                details[key] = value
+    except Exception:  # noqa: BLE001  the file is still listed, without them
+        pass
+    return details
 
 
 def _is_database(path: str) -> bool:
@@ -1028,6 +1089,11 @@ class BackupReader:
         from ios_backup_core.extractors.voice_memos import VoiceMemoExtractor
         extractor = VoiceMemoExtractor()
         return extractor.list_voice_memos(self._accessor)
+
+    def files(self):
+        """List the files kept in the Files app under On My iPhone, Recently Deleted ones marked ``is_deleted``."""
+        from ios_backup_core.extractors.files import FilesExtractor
+        return FilesExtractor().list_files(self._accessor)
 
     def calendars(self):
         """List the calendars, each with its account and how many events it holds."""

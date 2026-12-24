@@ -10,6 +10,7 @@ from ios_backup_core.extractors.whatsapp import WhatsAppExtractor
 from ios_backup_core.extractors.podcasts import PodcastExtractor
 from ios_backup_core.extractors.voice_memos import VoiceMemoExtractor
 from ios_backup_core.extractors.calendar_events import CalendarExtractor
+from ios_backup_core.extractors.files import FilesExtractor
 
 __all__ = [
     "MessageExtractor",
@@ -22,4 +23,5 @@ __all__ = [
     "PodcastExtractor",
     "VoiceMemoExtractor",
     "CalendarExtractor",
+    "FilesExtractor",
 ]
