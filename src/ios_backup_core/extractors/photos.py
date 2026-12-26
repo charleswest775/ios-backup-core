@@ -28,6 +28,13 @@ _KIND_MAP = {
     3: "live_photo",
 }
 
+# ZASSET.ZKINDSUBTYPE → kind label, for stills (ZKIND 0). Every Live Photo and screenshot
+# is ZKIND 0; only the subtype tells them from a plain photo (0) or a panorama (1).
+_STILL_SUBTYPE_MAP = {
+    2: "live_photo",
+    10: "screenshot",
+}
+
 # ZGENERICALBUM.ZKIND values. 2, 1505, 3571–3573 and 3998/3999 hold from iOS 13 to 17
 # in the public Hickman backups; none of those phones has a folder, so 4000 comes from
 # the Photos.sqlite documentation.
@@ -366,6 +373,8 @@ class PhotoExtractor:
         filename = row["ZFILENAME"] or ""
         kind_int = row["ZKIND"] if row["ZKIND"] is not None else 0
         kind = _KIND_MAP.get(kind_int, "unknown")
+        if kind_int == 0:
+            kind = _STILL_SUBTYPE_MAP.get(_column(row, "ZKINDSUBTYPE"), kind)
         width = _column(row, "ZWIDTH")
         height = _column(row, "ZHEIGHT")
         duration = _column(row, "ZDURATION")
