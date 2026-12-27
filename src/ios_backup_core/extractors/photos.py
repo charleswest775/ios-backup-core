@@ -20,12 +20,17 @@ from typing import Optional
 from ios_backup_core.db import connect_readonly, get_database
 from ios_backup_core.timestamps import APPLE_EPOCH
 
-# ZASSET.ZKIND → kind label
+# ZASSET.ZKIND → kind label. It tells only a still from a video.
 _KIND_MAP = {
     0: "photo",
     1: "video",
+}
+# ZASSET.ZKINDSUBTYPE of a still → kind label. In the public Hickman iOS 15.3.1 backup the two
+# stills with 2 have ZPLAYBACKSTYLE 3 (Live Photo) and a video length, and the one whose photo is
+# in the backup has its .MOV beside it; the 46 with 10 are all PNG screenshots.
+_STILL_SUBTYPES = {
     2: "live_photo",
-    3: "live_photo",
+    10: "screenshot",
 }
 
 # ZGENERICALBUM.ZKIND values. 2, 1505, 3571–3573 and 3998/3999 hold from iOS 13 to 17
@@ -70,6 +75,17 @@ def _apple_ts_to_iso(ts) -> Optional[str]:
         return dt.isoformat()
     except Exception:
         return None
+
+
+def asset_kind(kind, subtype=None) -> str:
+    """What an asset is, from its ZKIND and ZKINDSUBTYPE: "photo", "live_photo", "screenshot",
+    "video" or "unknown".
+
+    A Live Photo and a screenshot are stills (ZKIND 0) that only the subtype tells apart, so a
+    library without that column lists them as "photo". Any other subtype keeps what ZKIND says.
+    """
+    label = _KIND_MAP.get(kind if kind is not None else 0, "unknown")
+    return _STILL_SUBTYPES.get(subtype, label) if label == "photo" else label
 
 
 def asset_table(conn: sqlite3.Connection) -> str:
@@ -364,8 +380,7 @@ class PhotoExtractor:
     def _asset_row_to_dict(self, row, album_ids: list, file_hash: str) -> dict:
         """Convert a ZASSET sqlite3.Row to a photo asset dict."""
         filename = row["ZFILENAME"] or ""
-        kind_int = row["ZKIND"] if row["ZKIND"] is not None else 0
-        kind = _KIND_MAP.get(kind_int, "unknown")
+        kind = asset_kind(row["ZKIND"], _column(row, "ZKINDSUBTYPE"))
         width = _column(row, "ZWIDTH")
         height = _column(row, "ZHEIGHT")
         duration = _column(row, "ZDURATION")
