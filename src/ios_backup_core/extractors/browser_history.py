@@ -9,6 +9,7 @@ Changes:
   - Diagnostic stderr print kept (non-fatal, informs callers about raw data ranges)
 """
 
+import re
 import sqlite3
 import sys
 from datetime import datetime, timezone
@@ -16,6 +17,19 @@ from urllib.parse import urlparse
 
 from ios_backup_core.db import connect_readonly, get_database
 from ios_backup_core.timestamps import apple_to_iso, firefox_to_iso
+
+# A page opened again within this many seconds is one visit.
+_SAME_VISIT_S = 120
+
+_BEFORE_THE_SITE = re.compile(r"^https?://(www\.)?", re.IGNORECASE)
+# "#returns", a place in a page. Not "#/item/7", "#!item7" or "#id=7": there the page itself is named after the "#".
+_PLACE_IN_PAGE = re.compile(r"#[^/!?=&]*$")
+
+
+def _page(url: str) -> str:
+    """An address as two visits to one page share it: http or https, with or without "www." and a last "/",
+    at any place in the page."""
+    return _PLACE_IN_PAGE.sub("", _BEFORE_THE_SITE.sub("", url)).rstrip("/")
 
 
 class BrowserHistoryExtractor:
@@ -102,7 +116,10 @@ class BrowserHistoryExtractor:
         offset: int = 0,
         limit: int = 0,
     ) -> dict:
-        """List browser history visits, optionally filtered by browser."""
+        """List browser history visits, newest first, optionally filtered by browser.
+
+        A page opened again within two minutes is listed once, by its first visit.
+        """
         all_visits = []
         browsers_found = []
 
@@ -120,19 +137,22 @@ class BrowserHistoryExtractor:
 
         all_visits.sort(key=lambda v: v.get("visit_date") or "")
 
-        # Consolidate identical URLs visited within 120 seconds of each other.
+        # A page opened again within two minutes (a reload, a jump to a place in it, Back) is listed
+        # once. It's the same page only at the same address: many sites give every page one title.
+        # The addresses a redirect only passed through were never shown, so a site's are one visit.
         consolidated = []
         last_kept: dict = {}
         for v in all_visits:
             headline = (v.get("title") or v.get("domain") or v.get("url") or "").strip()
+            page = (v["browser"], headline, "" if v.pop("_passed_through", False) else _page(v["url"]))
             visit_date = v.get("visit_date")
             if visit_date and headline:
                 try:
                     ts = datetime.fromisoformat(visit_date.replace("Z", "+00:00"))
-                    prev = last_kept.get(headline)
-                    if prev is not None and (ts - prev).total_seconds() < 120:
+                    prev = last_kept.get(page)
+                    if prev is not None and (ts - prev).total_seconds() < _SAME_VISIT_S:
                         continue
-                    last_kept[headline] = ts
+                    last_kept[page] = ts
                 except Exception:
                     pass
             consolidated.append(v)
@@ -188,14 +208,17 @@ class BrowserHistoryExtractor:
             except Exception as de:
                 print(f"[browser_history] Safari diag error: {de}", file=sys.stderr, flush=True)
 
-            rows = cursor.execute("""
+            columns = {c[1] for c in cursor.execute("PRAGMA table_info(history_visits)")}
+            led_on = "hv.redirect_destination IS NOT NULL" if "redirect_destination" in columns else "0"
+            rows = cursor.execute(f"""
                 SELECT
                     hv.id AS visit_id,
                     hi.url,
                     hv.title,
                     hi.domain_expansion,
                     hv.visit_time,
-                    hi.visit_count
+                    hi.visit_count,
+                    {led_on} AS led_on
                 FROM history_visits hv
                 JOIN history_items hi ON hv.history_item = hi.id
                 ORDER BY hv.visit_time DESC
@@ -216,6 +239,7 @@ class BrowserHistoryExtractor:
                     "visit_date": visit_date,
                     "browser": "safari",
                     "visit_count": row["visit_count"],
+                    "_passed_through": bool(row["led_on"]) and not row["title"],  # a redirect's stop
                 })
 
             conn.close()
