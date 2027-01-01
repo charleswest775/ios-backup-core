@@ -147,15 +147,14 @@ class CallExtractor:
 
         return candidates
 
-    def _read_db(self, db_path: str, seen_ids: set, backup=None) -> list:
-        """Read all call records from a single DB, skipping IDs already seen.
+    def _read_db(self, db_path: str, backup=None) -> list:
+        """Read all call records from a single DB.
 
         Raises sqlite3.Error when the file can't be read as a database (an
         unencrypted iOS 27 backup can hold the file with content that isn't
         one), has no tables at all (an empty file), or its call table can't be
         read. A database with other tables but no call table holds no calls.
         """
-        rows_out = []
         conn = connect_readonly(db_path, backup)
         try:
             conn.row_factory = sqlite3.Row
@@ -204,17 +203,10 @@ class CallExtractor:
                 # No tables at all, as an empty file opens: never a call history store.
                 raise sqlite3.DatabaseError("no tables")
             else:
-                return rows_out
+                return []
         finally:
             conn.close()
-
-        for row in rows:
-            pk = row["Z_PK"]
-            if pk in seen_ids:
-                continue
-            seen_ids.add(pk)
-            rows_out.append(row)
-        return rows_out
+        return rows
 
     def _read_voicemails_as_calls(self, backup, contacts: dict) -> list:
         """Return each voicemail that isn't deleted as a synthetic call record.
@@ -289,21 +281,35 @@ class CallExtractor:
         db_paths = self._find_db_paths(backup)
         encrypted = bool(getattr(backup, "encrypted", False))
 
-        all_rows = []
+        all_rows = []  # (the call's id, its row)
         seen_ids: set = set()
+        seen_calls: set = set()
         unreadable = False
-        for db_path in db_paths:
+        for n, db_path in enumerate(db_paths, start=1):
             try:
-                all_rows.extend(self._read_db(db_path, seen_ids, backup))
+                rows = self._read_db(db_path, backup)
             except Exception as e:
                 unreadable = True
                 _log(f"could not read call history ({_describe_file(db_path)}, "
                      f"{'encrypted' if encrypted else 'unencrypted'} backup): {type(e).__name__}: {e}")
+                continue
+            # A call can be in two databases (a copy, or moved from the temporary one into the main
+            # one): the same caller at the same moment. Each database numbers its rows from 1, so
+            # the same number in two of them says nothing.
+            here = {(row["date"], _clean_text(row["address"])) for row in rows if row["date"]}
+            for row in rows:
+                if (row["date"], _clean_text(row["address"])) in seen_calls:
+                    continue
+                pk = row["Z_PK"]
+                call_id = pk if pk not in seen_ids else f"db{n}_{pk}"
+                seen_ids.add(call_id)
+                all_rows.append((call_id, row))
+            seen_calls |= here
 
         call_records = []
         call_fingerprints: set = set()
 
-        for row in all_rows:
+        for call_id, row in all_rows:
             address = _clean_text(row["address"])
             name = _clean_text(row["name"])
             contact_name = resolve_contact(address, contacts) or name or address or "Unknown"
@@ -354,7 +360,7 @@ class CallExtractor:
 
             call_records.append({
                 "_unix_ts": unix_ts,
-                "call_id": row["Z_PK"],
+                "call_id": call_id,
                 "address": address,
                 "contact_name": contact_name,
                 "date": apple_to_iso(apple_ts),
@@ -364,15 +370,12 @@ class CallExtractor:
                 "app": app_name,
             })
 
-        def _merge(extra_records):
-            for rec in extra_records:
-                clean_num = clean_phone_number(rec["address"])
-                key = (clean_num or rec["address"].lower(), int(rec["_unix_ts"]) // 60)
-                if key not in call_fingerprints:
-                    call_fingerprints.add(key)
-                    call_records.append(rec)
-
-        _merge(self._read_voicemails_as_calls(backup, contacts))
+        # A voicemail whose call is listed (the same caller in the same minute) adds nothing. Two
+        # voicemails are two calls, though, however close together.
+        for rec in self._read_voicemails_as_calls(backup, contacts):
+            clean_num = clean_phone_number(rec["address"])
+            if (clean_num or rec["address"].lower(), int(rec["_unix_ts"]) // 60) not in call_fingerprints:
+                call_records.append(rec)
 
         if not call_records:
             empty = {"calls": [], "total": 0, "offset": offset, "limit": limit}
