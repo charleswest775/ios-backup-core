@@ -54,6 +54,11 @@ _CURRENT_USER_RECORD = "__defaultOwner__"  # CKCurrentUserDefaultName
 # ZMARKEDFORDELETION set. Either one makes the note deleted.
 _TRASH_FOLDER_TYPE = 1
 
+# The folder every account begins with, for notes put in no other. It can't be renamed
+# or removed, its ZIDENTIFIER begins like this ("DefaultFolder-CloudKit",
+# "DefaultFolder-LocalAccount"), and its name follows the iPhone's language.
+_STANDARD_FOLDER = "DefaultFolder"
+
 
 def share_participants(blob, own_record_names=frozenset()) -> list:
     """Who a CKShare archive says it's shared with, besides the phone's owner.
@@ -280,6 +285,9 @@ class NoteExtractor:
         Each note also has ``is_locked``: True for one locked in Notes with a
         password or the passcode. Its title is listed, but its text is encrypted,
         so its body is empty.
+        ``folder`` is the name of the folder a note is in, or None: for the standard
+        "Notes" folder, which says nothing about a note, for one in Recently Deleted,
+        and where the iPhone kept none (notes.sqlite).
 
         Notes that are in the backup but can't be read are an ``error``. When one of the two
         files can be read and the other can't, ``incomplete`` says so beside the notes.
@@ -364,6 +372,7 @@ class NoteExtractor:
                     "shared_with": [],
                     "is_deleted": False,
                     "is_locked": False,
+                    "folder": None,
                 })
         finally:
             conn.close()
@@ -405,6 +414,7 @@ class NoteExtractor:
                     "shared_with": [],
                     "is_deleted": False,
                     "is_locked": False,
+                    "folder": None,
                 })
         finally:
             conn.close()
@@ -433,6 +443,8 @@ class NoteExtractor:
             if "ZMARKEDFORDELETION" in columns:
                 deleted_if.append("n.ZMARKEDFORDELETION = 1")
             deleted = f"COALESCE({' OR '.join(deleted_if)}, 0)" if deleted_if else "0"
+            folder = "f.ZTITLE2" if folder_join and "ZTITLE2" in columns else "NULL"
+            folder_id = "f.ZIDENTIFIER" if folder_join and "ZIDENTIFIER" in columns else "NULL"
             # A note locked in Notes (iOS 9.3+) keeps its title, but its text is encrypted with
             # the note's password (or, since iOS 16, the iPhone's passcode), so a backup can't show it
             locked = "COALESCE(n.ZISPASSWORDPROTECTED, 0)" if "ZISPASSWORDPROTECTED" in columns else "0"
@@ -461,6 +473,8 @@ class NoteExtractor:
                     {note_share} AS note_share,
                     {folder_share} AS folder_share,
                     {deleted} AS deleted,
+                    {folder} AS folder,
+                    {folder_id} AS folder_id,
                     {locked} AS locked
                 FROM ZICCLOUDSYNCINGOBJECT n
                 LEFT JOIN ZICNOTEDATA nd ON nd.ZNOTE = n.Z_PK
@@ -492,6 +506,9 @@ class NoteExtractor:
                     if person not in shared_with:
                         shared_with.append(person)
 
+                folder_name = str(row["folder"] or "").strip()
+                standard = folder_name == "Notes" or str(row["folder_id"] or "").startswith(_STANDARD_FOLDER)
+
                 notes.append({
                     "note_id": row["Z_PK"],
                     "title": row["title"] or "Untitled",
@@ -503,6 +520,7 @@ class NoteExtractor:
                     "shared_with": shared_with,
                     "is_deleted": bool(row["deleted"]),
                     "is_locked": is_locked,
+                    "folder": None if standard or row["deleted"] else folder_name or None,
                 })
         finally:
             conn.close()
