@@ -398,7 +398,8 @@ class PhotoExtractor:
             "duration": float(duration) if duration is not None else 0.0,
             "favorite": bool(_column(row, "ZFAVORITE")),
             "hidden": bool(_column(row, "ZHIDDEN")),
-            "has_adjustments": bool(_column(row, "ZHASADJUSTMENTS")),
+            # iOS 26 has ZADJUSTMENTSSTATE in its place (17.3 didn't): 2 the user's edit, 3 the camera's own
+            "has_adjustments": bool(_column(row, "ZHASADJUSTMENTS", "ZADJUSTMENTSSTATE")),
             "burst_uuid": uuid_text(_column(row, "ZAVALANCHEUUID", "ZBURSTUUID")),
             "latitude": latitude,
             "longitude": longitude,
