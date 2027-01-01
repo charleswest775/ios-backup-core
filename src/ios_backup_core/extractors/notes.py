@@ -14,7 +14,7 @@ import sqlite3
 import sys
 from html.parser import HTMLParser
 
-from ios_backup_core.db import connect_readonly, get_database, is_io_error, is_listed, is_other_layout
+from ios_backup_core.db import connect_readonly, get_database, is_io_error, is_listed, is_other_apps, is_other_layout
 from ios_backup_core.protobuf import (
     WIRE_LEN,
     ProtobufError,
@@ -314,7 +314,8 @@ class NoteExtractor:
 
     def _notestore_notes(self, backup, read) -> list:
         """The notes in NoteStore.sqlite (iOS 9 and later), or [] when it has none."""
-        listed = [(f["path"], f["domain"]) for f in backup.list_files(path_like="%NoteStore.sqlite")]
+        listed = [(f["path"], f["domain"]) for f in backup.list_files(path_like="%NoteStore.sqlite")
+                  if not is_other_apps(f["domain"])]
         # When the file list can't be searched, try where iOS 11 and later keep it
         for path, domain in listed or [("NoteStore.sqlite", "AppDomainGroup-group.com.apple.notes")]:
             notes = read(self._parse_notestore, path, domain)

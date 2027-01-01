@@ -256,6 +256,22 @@ def test_the_temporary_call_history_isnt_missed(backup):
     assert result["total"] == ROWS and "incomplete" not in result
 
 
+@pytest.mark.parametrize("mine, other, read, key", [
+    # LINE, seen in a public iOS 15 backup: a property list with a database's name
+    (CALLS, ("AppDomainGroup-group.com.linecorp.line", "Library/NCXVoIP/u0123456789abcdef_CallHistory.db"),
+     lambda b: CallExtractor().list_calls(b, {}), "calls"),
+    (NOTES, ("AppDomain-com.example.writer", "Documents/NoteStore.sqlite"), lambda b: NoteExtractor().list_notes(b), "notes"),
+])
+@pytest.mark.parametrize("its_own", [True, False])
+def test_another_apps_file_of_that_name_is_not_the_iphones(backup, monkeypatch, mine, other, read, key, its_own):
+    monkeypatch.setitem(SCHEMAS, other, SCHEMAS[mine])
+    for damaged in ({other: "not a database"}, {}):  # unreadable, or even laid out alike
+        result = read(backup(*([mine] if its_own else []), other, damaged=damaged, password=PASSWORD))
+        assert len(result[key]) == (ROWS if its_own else 0) and not {"error", "incomplete"} & set(result)
+        if key == "calls" and not its_own:
+            assert result["empty_reason"] == "not_in_backup"
+
+
 # ── An emptied file, which SQLite opens as a database with nothing in it ─────
 
 @pytest.mark.parametrize("which, read", [

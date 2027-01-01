@@ -44,6 +44,15 @@ def is_listed(backup, relative_path: str, domain: str = "HomeDomain") -> bool:
         return False
 
 
+def is_other_apps(domain: Optional[str]) -> bool:
+    """Whether a domain belongs to an app that isn't Apple's.
+
+    Apps name files as they like: LINE keeps a settings file called ``..._CallHistory.db``, which
+    is no call history of the iPhone's, and no damaged one either.
+    """
+    return (domain or "").startswith("AppDomain") and "com.apple." not in domain.lower()
+
+
 def open_database(backup, relative_path: str, domain: str = "HomeDomain") -> Optional[sqlite3.Connection]:
     """A connection to a database in the backup, or None when the backup has no such file.
 

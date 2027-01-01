@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from ios_backup_core.contacts import clean_phone_number, resolve_contact
-from ios_backup_core.db import connect_readonly, get_database, is_io_error
+from ios_backup_core.db import connect_readonly, get_database, is_io_error, is_other_apps
 from ios_backup_core.timestamps import APPLE_EPOCH_OFFSET, apple_to_iso
 
 
@@ -145,7 +145,7 @@ class CallExtractor:
             domain = entry.get("domain", "HomeDomain")
             file_hash = entry.get("hash", "")
 
-            if not self._is_db_path(rel_path):
+            if not self._is_db_path(rel_path) or is_other_apps(domain):
                 continue
 
             if file_hash in seen_hashes:
