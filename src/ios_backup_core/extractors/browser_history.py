@@ -15,8 +15,12 @@ import sys
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
-from ios_backup_core.db import connect_readonly, get_database
+from ios_backup_core.db import connect_readonly, get_database, is_io_error, is_listed, is_other_layout
+from ios_backup_core.extractors.calls import keeps_history_out
 from ios_backup_core.timestamps import apple_to_iso, firefox_to_iso
+
+UNREADABLE = "Web history is in this backup but could not be read. The backup may be incomplete or damaged."
+SOME_UNREADABLE = "Some of the web history could not be read. The backup may be incomplete or damaged."
 
 # A page opened again within this many seconds is one visit.
 _SAME_VISIT_S = 120
@@ -119,18 +123,25 @@ class BrowserHistoryExtractor:
         """List browser history visits, newest first, optionally filtered by browser.
 
         A page opened again within two minutes is listed once, by its first visit.
+
+        History that's in the backup but can't be read is an ``error``. When some of it can, as
+        another browser's, ``incomplete`` says so beside the visits.
         """
         all_visits = []
         browsers_found = []
+        whole = True
 
         if browser in ("all", "safari"):
-            safari_visits, _ = self._get_safari_history(backup)
+            safari_visits, read = self._get_safari_history(backup)
+            # What an unencrypted backup can have in its place was never Safari's history
+            whole = read or keeps_history_out(backup)
             if safari_visits:
                 all_visits.extend(safari_visits)
                 browsers_found.append("safari")
 
         if browser in ("all", "firefox"):
-            firefox_visits, _ = self._get_firefox_history(backup)
+            firefox_visits, read = self._get_firefox_history(backup)
+            whole = whole and read
             if firefox_visits:
                 all_visits.extend(firefox_visits)
                 browsers_found.append("firefox")
@@ -171,6 +182,7 @@ class BrowserHistoryExtractor:
             "offset": offset,
             "limit": limit,
             "browsers_found": browsers_found,
+            **({} if whole else {"incomplete": SOME_UNREADABLE} if total else {"error": UNREADABLE}),
         }
 
     def _extract_domain(self, url: str) -> str:
@@ -181,10 +193,10 @@ class BrowserHistoryExtractor:
             return url
 
     def _get_safari_history(self, backup) -> tuple:
-        """Get Safari browser history. Returns (visits_list, total_count)."""
+        """Get Safari browser history. Returns (visits_list, whether it could be read)."""
         db_path = get_database(backup, self.SAFARI_HISTORY_PATH, domain=self.SAFARI_DOMAIN)
         if not db_path:
-            return [], 0
+            return [], not is_listed(backup, self.SAFARI_HISTORY_PATH, self.SAFARI_DOMAIN)
 
         visits = []
         try:
@@ -244,13 +256,16 @@ class BrowserHistoryExtractor:
 
             conn.close()
         except Exception as e:
+            if is_io_error(e):
+                raise  # the drive's trouble, which can pass: the caller has words for it
             print(f"[browser_history] Safari parse error: {e}", file=sys.stderr, flush=True)
+            return visits, is_other_layout(e)
 
-        return visits, len(visits)
+        return visits, True
 
     def _read_firefox_db(self, db_path: str, schema: str, id_prefix: str,
-                         backup=None) -> list:
-        """Read visits from a single Firefox database."""
+                         backup=None) -> tuple:
+        """Read visits from a single Firefox database. Returns (visits_list, whether it could be read)."""
         visits = []
         try:
             conn = connect_readonly(db_path, backup)
@@ -293,21 +308,27 @@ class BrowserHistoryExtractor:
 
             conn.close()
         except Exception as e:
+            if is_io_error(e):
+                raise
             print(
                 f"[browser_history] Firefox parse error ({schema}): {e}",
                 file=sys.stderr, flush=True,
             )
-        return visits
+            return visits, is_other_layout(e)
+        return visits, True
 
     def _get_firefox_history(self, backup) -> tuple:
-        """Get Firefox browser history from all databases."""
+        """Get Firefox browser history from all databases. Returns (visits_list, whether all of it could be read)."""
         dbs = self._find_all_firefox_dbs(backup)
+        whole = not any(is_listed(backup, path, domain) and not get_database(backup, path, domain=domain)
+                        for domain in self.FIREFOX_DOMAINS for path in self.FIREFOX_LEGACY_PATHS + self.FIREFOX_PLACES_PATHS)
 
         places_visits = []
         legacy_visits = []
 
         for db_path, schema in dbs:
-            visits = self._read_firefox_db(db_path, schema, schema[0], backup)
+            visits, read = self._read_firefox_db(db_path, schema, schema[0], backup)
+            whole = whole and read
             if schema == "places":
                 places_visits.extend(visits)
             else:
@@ -329,4 +350,4 @@ class BrowserHistoryExtractor:
                 seen.add(key)
                 deduped.append(v)
 
-        return deduped, len(deduped)
+        return deduped, whole

@@ -11,9 +11,10 @@ Changes:
 import gzip
 import plistlib
 import sqlite3
+import sys
 from html.parser import HTMLParser
 
-from ios_backup_core.db import connect_readonly, get_database
+from ios_backup_core.db import connect_readonly, get_database, is_io_error, is_listed, is_other_layout
 from ios_backup_core.protobuf import (
     WIRE_LEN,
     ProtobufError,
@@ -25,6 +26,9 @@ from ios_backup_core.protobuf import (
     sub_message,
 )
 from ios_backup_core.timestamps import apple_to_iso
+
+UNREADABLE = "Notes are in this backup but could not be read. The backup may be incomplete or damaged."
+SOME_UNREADABLE = "Some notes could not be read. The backup may be incomplete or damaged."
 
 # Core Data numbers attribute columns per entity, and the numbering moves between
 # releases: iOS 15 keeps a note's creation date in ZCREATIONDATE3, while older
@@ -276,31 +280,46 @@ class NoteExtractor:
         Each note also has ``is_locked``: True for one locked in Notes with a
         password or the passcode. Its title is listed, but its text is encrypted,
         so its body is empty.
+
+        Notes that are in the backup but can't be read are an ``error``. When one of the two
+        files can be read and the other can't, ``incomplete`` says so beside the notes.
         """
-        notes = self._notestore_notes(backup)
-        legacy = []
-        db_path = get_database(backup, self.NOTES_DB_PATH, domain="HomeDomain")
-        if db_path:
-            legacy = self._parse_legacy_notes(db_path, backup)
+        lost = []  # the files that couldn't be read
+
+        def read(parse, path: str, domain: str) -> list:
+            try:
+                db_path = get_database(backup, path, domain=domain)
+                if db_path:
+                    return parse(db_path, backup)
+                if is_listed(backup, path, domain):
+                    lost.append(path)
+            except Exception as e:
+                if is_io_error(e):
+                    raise  # the drive's trouble, which can pass: the caller has words for it
+                if not is_other_layout(e):
+                    print(f"[notes] could not read {path}: {e}", file=sys.stderr, flush=True)
+                    lost.append(path)
+            return []
+
+        notes = self._notestore_notes(backup, read)
+        legacy = read(self._parse_legacy_notes, self.NOTES_DB_PATH, "HomeDomain")
         if notes and legacy:
             for note in legacy:
                 note["note_id"] = f"legacy_{note['note_id']}"
         notes = notes + legacy
         notes.sort(key=lambda n: n["modified"] or "", reverse=True)
+        if lost:
+            return {"notes": notes, "incomplete": SOME_UNREADABLE} if notes else {"notes": [], "error": UNREADABLE}
         return {"notes": notes}
 
-    def _notestore_notes(self, backup) -> list:
+    def _notestore_notes(self, backup, read) -> list:
         """The notes in NoteStore.sqlite (iOS 9 and later), or [] when it has none."""
-        for f in backup.list_files(path_like="%NoteStore.sqlite"):
-            extracted = get_database(backup, f["path"], domain=f["domain"])
-            if extracted:
-                notes = self._parse_notestore(extracted, backup)
-                if notes:
-                    return notes
+        listed = [(f["path"], f["domain"]) for f in backup.list_files(path_like="%NoteStore.sqlite")]
         # When the file list can't be searched, try where iOS 11 and later keep it
-        notestore_path = get_database(backup, "NoteStore.sqlite", domain="AppDomainGroup-group.com.apple.notes")
-        if notestore_path:
-            return self._parse_notestore(notestore_path, backup)
+        for path, domain in listed or [("NoteStore.sqlite", "AppDomainGroup-group.com.apple.notes")]:
+            notes = read(self._parse_notestore, path, domain)
+            if notes:
+                return notes
         return []
 
     def _parse_legacy_notes(self, db_path: str, backup=None) -> list:
@@ -309,8 +328,8 @@ class NoteExtractor:
         if notes:
             return notes
         notes = []
+        conn = connect_readonly(db_path, backup)
         try:
-            conn = connect_readonly(db_path, backup)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA cache_size = -10000")
             conn.execute("PRAGMA temp_store = MEMORY")
@@ -345,10 +364,8 @@ class NoteExtractor:
                     "is_deleted": False,
                     "is_locked": False,
                 })
-
+        finally:
             conn.close()
-        except Exception:
-            pass
 
         return notes
 
@@ -359,9 +376,8 @@ class NoteExtractor:
         notes in accounts that weren't upgraded.
         """
         notes = []
-        conn = None
+        conn = connect_readonly(db_path, backup)
         try:
-            conn = connect_readonly(db_path, backup)
             conn.row_factory = sqlite3.Row
             columns = {r[1] for r in conn.execute("PRAGMA table_info(ZNOTE)")}
             if not columns:
@@ -389,18 +405,15 @@ class NoteExtractor:
                     "is_deleted": False,
                     "is_locked": False,
                 })
-        except sqlite3.Error:
-            pass
         finally:
-            if conn is not None:
-                conn.close()
+            conn.close()
         return notes
 
     def _parse_notestore(self, db_path: str, backup=None) -> list:
-        """Parse the newer NoteStore.sqlite format (iOS 11+)."""
+        """Parse the newer NoteStore.sqlite format (iOS 11+). Raises sqlite3.Error when it can't be read."""
         notes = []
+        conn = connect_readonly(db_path, backup)
         try:
-            conn = connect_readonly(db_path, backup)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA cache_size = -10000")
             conn.execute("PRAGMA temp_store = MEMORY")
@@ -490,9 +503,7 @@ class NoteExtractor:
                     "is_deleted": bool(row["deleted"]),
                     "is_locked": is_locked,
                 })
-
+        finally:
             conn.close()
-        except Exception:
-            pass
 
         return notes

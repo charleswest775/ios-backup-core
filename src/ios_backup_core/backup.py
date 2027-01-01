@@ -47,6 +47,9 @@ DAMAGED_MBDB_MESSAGE = (
     "This backup was made by iOS 9 or earlier, and its list of files "
     "(Manifest.mbdb) is damaged or incomplete, so it can't be opened."
 )
+DAMAGED_MANIFEST_MESSAGE = (
+    "This backup's list of files (Manifest.db) is damaged or can't be read, so the backup can't be opened."
+)
 
 
 # An encrypted backup's files are decrypted into a temp folder ("iosbackup_<process
@@ -317,9 +320,12 @@ class LocalBackupAccessor:
         the backup has a non-empty -wal, both are copied into the temp dir
         under matching names; the backup itself is never written to. Decrypted
         files already land side by side in the temp dir.
+
+        None too for a file that's empty and that the backup lists with something in it, as a copy
+        that failed leaves one: SQLite opens it as a database where there's nothing.
         """
         db_path = self.get_file(relative_path, domain)
-        if not db_path:
+        if not db_path or (os.path.getsize(db_path) == 0 and self._listed_size(relative_path, domain)):
             return None
         wal_path = self.get_file(relative_path + "-wal", domain)
         if not wal_path or wal_path == db_path + "-wal" or os.path.getsize(wal_path) == 0:
@@ -333,6 +339,11 @@ class LocalBackupAccessor:
             name = os.path.basename(relative_path) or "database"
             self._file_cache[cache_key] = self._copy_with_wal(db_path, wal_path, name)
         return self._file_cache[cache_key] or db_path
+
+    def _listed_size(self, relative_path: str, domain: str) -> Optional[int]:
+        """How big the backup's own list says a file is, or None when it doesn't say."""
+        return next((f["size"] for f in self.list_files(domain=domain, path_like=relative_path, details=True)
+                     if f["path"] == relative_path), None)
 
     def list_files(
         self,
@@ -449,16 +460,24 @@ class LocalBackupAccessor:
     def check_manifest(self) -> None:
         """Read the backup's list of files now, so a damaged one fails at open, not on first use.
 
-        Only a backup made by iOS 9 or earlier has work to do here: its
-        Manifest.mbdb is turned into a database. Raises ValueError, with a
-        message for people, if that can't be read.
+        For a backup made by iOS 9 or earlier its Manifest.mbdb is turned into a
+        database. Raises ValueError, with a message for people, if the list can't
+        be read: every kind of data would look like it was never in the backup.
+        An encrypted backup's list was read with its password.
         """
         if self._encrypted:
             return
         try:
-            self._get_manifest_db()
+            manifest = self._get_manifest_db()
         except (MbdbError, OSError) as e:
             raise ValueError(DAMAGED_MBDB_MESSAGE) from e
+        if not manifest:
+            return
+        try:
+            with contextlib.closing(connect_readonly(manifest, self)) as conn:
+                conn.execute("SELECT fileID FROM Files LIMIT 1").fetchone()
+        except sqlite3.Error as e:
+            raise ValueError(DAMAGED_MANIFEST_MESSAGE) from e
 
     def cleanup(self) -> None:
         """Remove the temporary directory used for extracted files."""
@@ -858,9 +877,8 @@ def open_local_backup(
 
     Raises:
         ValueError — backup_dir does not contain a valid backup, or
-                     decryption fails (wrong password included), or the
-                     Manifest.mbdb of a backup made by iOS 9 or earlier is
-                     damaged.
+                     decryption fails (wrong password included), or its list
+                     of files (Manifest.db, Manifest.mbdb) is damaged.
         RuntimeError — encrypted backup requested but iphone-backup-decrypt
                        (or, for iOS 9 and earlier, pycryptodome) can't be
                        loaded.
@@ -872,7 +890,7 @@ def open_local_backup(
     encrypted = info["encrypted"]
     decrypted_backup = None
 
-    if info["manifest_format"] == "mbdb" and not encrypted:
+    if not encrypted:
         accessor = LocalBackupAccessor(
             backup_dir=backup_dir,
             udid=info.get("udid", os.path.basename(backup_dir)),
@@ -924,6 +942,9 @@ def open_local_backup(
             with decrypted_backup.manifest_db_cursor() as cur:
                 cur.execute("SELECT COUNT(*) FROM Files")
         except Exception as e:
+            # Not the password: the keys opened, and the list of files they decrypt is damaged
+            if isinstance(e, sqlite3.Error) or any(words in str(e) for words in ("Manifest.db", "CBC padding", "AES decryption length")):
+                raise ValueError(DAMAGED_MANIFEST_MESSAGE) from e
             raise ValueError(f"Failed to decrypt backup: {e}") from e
         _look_files_up_by_path(decrypted_backup)
 

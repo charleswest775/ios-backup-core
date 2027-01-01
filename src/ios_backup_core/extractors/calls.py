@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from ios_backup_core.contacts import clean_phone_number, resolve_contact
-from ios_backup_core.db import connect_readonly, get_database
+from ios_backup_core.db import connect_readonly, get_database, is_io_error
 from ios_backup_core.timestamps import APPLE_EPOCH_OFFSET, apple_to_iso
 
 
@@ -43,7 +43,18 @@ UNREADABLE = (
     "The backup may be incomplete or damaged."
 )
 
+SOME_UNREADABLE = "Some calls could not be read. The backup may be incomplete or damaged."
+
 _SQLITE_HEADER = b"SQLite format 3\x00"
+
+
+def keeps_history_out(backup) -> bool:
+    """Whether the iPhone kept its call history and Safari's history out of this backup, as iOS 13 and
+    later do unless it's encrypted. iOS 27 can leave a file in their place that isn't a database."""
+    if getattr(backup, "encrypted", False):
+        return False
+    version = str((getattr(backup, "info", None) or {}).get("product_version") or "").split(".")[0]
+    return not version.isdigit() or int(version) >= 13
 
 
 def _log(message: str) -> None:
@@ -113,17 +124,17 @@ class CallExtractor:
     def _is_db_path(rel_path: str) -> bool:
         return rel_path.endswith((".storedata", ".db"))
 
-    def _db_listed(self, backup) -> bool:
-        """True if the manifest lists a call history database, readable or not."""
-        return any(
-            self._is_db_path(entry.get("path", ""))
-            for entry in backup.list_files(path_like="%CallHistory%")
-        )
-
     def _find_db_paths(self, backup) -> list:
         """Return all candidate call history DB paths by searching the manifest.
 
         Each comes with its -wal, so SQLite reads un-checkpointed records too.
+        """
+        return [local for _path, local in self._databases(backup) if local]
+
+    def _databases(self, backup) -> list:
+        """(path in the backup, local path or None) of each call history database the backup lists.
+
+        None for one that's listed and can't be had: its file isn't in the backup's folder, or can't be read.
         """
         candidates = []
         seen_hashes: set = set()
@@ -143,7 +154,7 @@ class CallExtractor:
             p = get_database(backup, rel_path, domain=domain)
             if p:
                 seen_hashes.add(file_hash)
-                candidates.append(p)
+            candidates.append((rel_path, p))
 
         return candidates
 
@@ -275,22 +286,31 @@ class CallExtractor:
         backup, ``"requires_encryption"`` too: an unencrypted iOS 27 backup
         can list the file and hold content that isn't a database, and an
         encrypted backup is the way to the calls either way. In an encrypted
-        backup it is an ``error`` in plain words (never SQLite's own message),
-        with no ``empty_reason``.
+        backup, or one from before iOS 13, it is an ``error`` in plain words
+        (never SQLite's own message), with no ``empty_reason``. When there are
+        calls all the same, as those known from their voicemails, ``incomplete``
+        says so beside them.
         """
-        db_paths = self._find_db_paths(backup)
+        databases = self._databases(backup)
         encrypted = bool(getattr(backup, "encrypted", False))
+        kept_out = keeps_history_out(backup)
 
         all_rows = []  # (the call's id, its row)
         seen_ids: set = set()
         seen_calls: set = set()
-        unreadable = False
-        for n, db_path in enumerate(db_paths, start=1):
+        unreadable = history_lost = False
+        for n, (rel_path, db_path) in enumerate(databases, start=1):
             try:
+                if not db_path:
+                    raise sqlite3.DatabaseError("listed in the backup, but its file can't be had")
                 rows = self._read_db(db_path, backup)
             except Exception as e:
+                if is_io_error(e):
+                    raise  # the drive's trouble, which can pass: the caller has words for it
                 unreadable = True
-                _log(f"could not read call history ({_describe_file(db_path)}, "
+                # CallHistoryTemp.storedata holds only calls from before the iPhone is first unlocked
+                history_lost = history_lost or "temp" not in rel_path.lower()
+                _log(f"could not read call history ({_describe_file(db_path) if db_path else 'not in the folder'}, "
                      f"{'encrypted' if encrypted else 'unencrypted'} backup): {type(e).__name__}: {e}")
                 continue
             # A call can be in two databases (a copy, or moved from the temporary one into the main
@@ -381,13 +401,12 @@ class CallExtractor:
             empty = {"calls": [], "total": 0, "offset": offset, "limit": limit}
             # Listed but not readable: content that isn't a database, or a file
             # the backup's folder doesn't have.
-            listed_unreadable = unreadable or (not db_paths and self._db_listed(backup))
-            if not encrypted and (listed_unreadable or not db_paths):
+            if (kept_out and unreadable) or (not encrypted and not databases):
                 empty["empty_reason"] = "requires_encryption"
                 empty["error"] = REQUIRES_ENCRYPTION
-            elif listed_unreadable:
+            elif unreadable:
                 empty["error"] = UNREADABLE
-            elif db_paths:
+            elif databases:
                 empty["empty_reason"] = "no_records"
             else:
                 empty["empty_reason"] = "not_in_backup"
@@ -403,4 +422,5 @@ class CallExtractor:
             "total": total,
             "offset": offset,
             "limit": limit,
+            **({"incomplete": SOME_UNREADABLE} if history_lost and not kept_out else {}),
         }
