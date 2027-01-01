@@ -256,6 +256,10 @@ def test_notes_and_safari_read_back(tmp_path, snapshot):
     # Notes in Recently Deleted: one deleted ten days before the iOS 15 backup is gone
     # by iOS 17's; the other is still in Work then, deleted two weeks before iOS 26's.
     assert {n["title"]: n["is_deleted"] for n in notes} == {n["title"]: n["deleted"] for n in expected["notes"]}
+    # The folder's name, but not the standard one's or Recently Deleted's
+    assert {n["title"]: n["folder"] for n in notes} == {
+        n["title"]: None if n["folder"] in ("Notes", "Recently Deleted") else n["folder"] for n in expected["notes"]
+    }
     assert sorted(n["title"] for n in notes if n["is_deleted"]) == {
         "ios15": ["Old packing list"], "ios17": [], "ios26": ["Meeting scratch"],
     }[snapshot]

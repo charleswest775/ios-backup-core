@@ -9,14 +9,18 @@ instrumentation stripped — library should be silent.
 import math
 import re
 import sqlite3
+import sys
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Optional
 
-from ios_backup_core.db import connect_readonly, get_database
+from ios_backup_core.db import connect_readonly, get_database, is_io_error, is_other_layout, open_database
 
 if TYPE_CHECKING:
     from ios_backup_core.backup import BackupAccessor
 
+
+UNREADABLE = "Contacts are in this backup but could not be read. The backup may be incomplete or damaged."
+SOME_UNREADABLE = "Some contact details could not be read. The backup may be incomplete or damaged."
 
 # ABMultiValue.property: what kind of value a row holds (AddressBook's ABPropertyID):
 # 3 phone numbers, 4 email addresses, 5 postal addresses.
@@ -87,19 +91,24 @@ def read_addresses(conn: sqlite3.Connection) -> dict[int, list[dict]]:
     no parts filled in is left out. A database without those tables gives {}.
     """
     try:
-        rows = conn.execute("""
-            SELECT mv.UID AS uid, mv.record_id AS record_id, l.value AS label,
-                   k.value AS key, e.value AS value
-            FROM ABMultiValue mv
-            LEFT JOIN ABMultiValueLabel l ON l.ROWID = mv.label
-            LEFT JOIN ABMultiValueEntry e ON e.parent_id = mv.UID
-            LEFT JOIN ABMultiValueEntryKey k ON k.ROWID = e.key
-            WHERE mv.property = ?
-            ORDER BY mv.record_id, mv.identifier, mv.UID
-        """, (_ADDRESS,)).fetchall()
+        return _addresses(conn.execute(_ADDRESS_ROWS, (_ADDRESS,)).fetchall())
     except sqlite3.Error:
         return {}
 
+
+_ADDRESS_ROWS = """
+    SELECT mv.UID AS uid, mv.record_id AS record_id, l.value AS label,
+           k.value AS key, e.value AS value
+    FROM ABMultiValue mv
+    LEFT JOIN ABMultiValueLabel l ON l.ROWID = mv.label
+    LEFT JOIN ABMultiValueEntry e ON e.parent_id = mv.UID
+    LEFT JOIN ABMultiValueEntryKey k ON k.ROWID = e.key
+    WHERE mv.property = ?
+    ORDER BY mv.record_id, mv.identifier, mv.UID
+"""
+
+
+def _addresses(rows) -> dict[int, list[dict]]:
     by_uid: dict[int, tuple[int, dict]] = {}
     for row in rows:
         uid, record_id, label, key, value = (row[0], row[1], row[2], row[3], row[4])
@@ -330,67 +339,79 @@ class ContactResolver:
         (birthday_from_column: "YYYY-MM-DD", "--MM-DD" without a year, or None) and
         ``addresses`` (read_addresses: label plus street, sub_locality, city,
         sub_administrative_area, state, postal_code, country, country_code).
+
+        An address book that's in the backup but can't be read is an ``error``. When only some
+        of it can, ``incomplete`` says so beside the cards, which then lack what couldn't be read.
         """
-        db_path = get_database(backup, self.ADDRESS_BOOK_PATH, domain="HomeDomain")
-        if not db_path:
+        try:
+            conn = open_database(backup, self.ADDRESS_BOOK_PATH)
+        except sqlite3.Error as e:
+            if is_io_error(e):
+                raise  # the drive's trouble, which can pass: the caller has words for it
+            _log(f"could not open the address book: {e}")
+            return {"contacts": [], "error": UNREADABLE}
+        if conn is None:
             return {"contacts": []}
 
-        contact_list = []
-        try:
-            conn = connect_readonly(db_path, backup)
-            conn.row_factory = sqlite3.Row
+        problems = []
 
+        def read(query: str, *params) -> list:
+            """The rows; none, and a problem noted, when they can't be read."""
+            try:
+                return conn.execute(query, params).fetchall()
+            except sqlite3.Error as e:
+                if is_io_error(e):
+                    raise
+                if not is_other_layout(e):
+                    problems.append(e)
+                return []
+
+        try:
+            conn.row_factory = sqlite3.Row
             # guid is the card's identifier, which Photos keeps (ZPERSON.ZPERSONURI) for a
             # person in its People album the user linked to the card.
-            person_cols = {col[1] for col in conn.execute("PRAGMA table_info('ABPerson')")}
+            person_cols = {col[1] for col in read("PRAGMA table_info('ABPerson')")}
             has_guid = "guid" in person_cols
             has_birthday = "Birthday" in person_cols
-            persons = conn.execute(f"""
+            persons = read(f"""
                 SELECT ROWID, First, Last, Organization, Department, Note,
                        {'guid' if has_guid else 'NULL'} AS guid,
                        {'Birthday' if has_birthday else 'NULL'} AS birthday
                 FROM ABPerson
                 ORDER BY First, Last
-            """).fetchall()
-            addresses = read_addresses(conn)
+            """)
+            if problems:
+                _log(f"could not read the address book: {problems[0]}")
+                return {"contacts": [], "error": UNREADABLE}
+            addresses = _addresses(read(_ADDRESS_ROWS, _ADDRESS))
+            values = "SELECT value FROM ABMultiValue WHERE record_id = ? AND property = ?"
 
+            contact_list = []
             for person in persons:
                 pid = person["ROWID"]
                 first = person["First"] or ""
                 last = person["Last"] or ""
-
-                phones = [
-                    row["value"]
-                    for row in conn.execute(
-                        "SELECT value FROM ABMultiValue WHERE record_id = ? AND property = 3",
-                        (pid,)
-                    ).fetchall()
-                ]
-
-                emails = [
-                    row["value"]
-                    for row in conn.execute(
-                        "SELECT value FROM ABMultiValue WHERE record_id = ? AND property = 4",
-                        (pid,)
-                    ).fetchall()
-                ]
-
                 contact_list.append({
                     "id": pid,
                     "first_name": first,
                     "last_name": last,
                     "display_name": f"{first} {last}".strip() or person["Organization"] or "Unknown",
                     "organization": person["Organization"],
-                    "phones": phones,
-                    "emails": emails,
+                    "phones": [row["value"] for row in read(values, pid, 3)],
+                    "emails": [row["value"] for row in read(values, pid, 4)],
                     "note": person["Note"],
                     "guid": person["guid"],
                     "birthday": birthday_from_column(person["birthday"]),
                     "addresses": addresses.get(pid, []),
                 })
-
+        finally:
             conn.close()
-        except Exception:
-            pass
 
+        if problems:
+            _log(f"could not read some of the address book: {problems[0]}")
+            return {"contacts": contact_list, "incomplete": SOME_UNREADABLE}
         return {"contacts": contact_list}
+
+
+def _log(message: str) -> None:
+    print(f"[contacts] {message}", file=sys.stderr, flush=True)

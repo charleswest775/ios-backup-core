@@ -32,6 +32,46 @@ def get_database(backup, relative_path: str, domain: str = "HomeDomain") -> Opti
     return db_path
 
 
+def is_listed(backup, relative_path: str, domain: str = "HomeDomain") -> bool:
+    """Whether the backup's own list of files names this one.
+
+    A database that's listed and can't be had (get_database gives None) is missing from the
+    backup's folder, or can't be read there. One that isn't listed was never in the backup.
+    """
+    try:
+        return any(f.get("path") == relative_path for f in backup.list_files(domain=domain, path_like=relative_path))
+    except Exception:
+        return False
+
+
+def is_other_apps(domain: Optional[str]) -> bool:
+    """Whether a domain belongs to an app that isn't Apple's.
+
+    Apps name files as they like: LINE keeps a settings file called ``..._CallHistory.db``, which
+    is no call history of the iPhone's, and no damaged one either.
+    """
+    return (domain or "").startswith("AppDomain") and "com.apple." not in domain.lower()
+
+
+def open_database(backup, relative_path: str, domain: str = "HomeDomain") -> Optional[sqlite3.Connection]:
+    """A connection to a database in the backup, or None when the backup has no such file.
+
+    Raises sqlite3.Error when it has, but the file can't be read, so that a caller never takes a
+    damaged database for one the iPhone didn't have.
+    """
+    db_path = get_database(backup, relative_path, domain=domain)
+    if db_path:
+        return connect_readonly(db_path, backup)
+    if is_listed(backup, relative_path, domain):
+        raise sqlite3.DatabaseError("listed in the backup, but its file can't be had")
+    return None
+
+
+def is_other_layout(error: BaseException) -> bool:
+    """Whether a SQLite error says a table or column isn't there: another iOS version's layout, not damage."""
+    return isinstance(error, sqlite3.OperationalError) and str(error).startswith("no such ")
+
+
 def connect_readonly(db_path: str, backup=None, ignore_wal: bool = False) -> sqlite3.Connection:
     """Open a SQLite database for reading, without writing to it or beside it.
 

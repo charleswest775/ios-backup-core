@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from ios_backup_core.contacts import clean_phone_number, resolve_contact
-from ios_backup_core.db import connect_readonly, get_database
+from ios_backup_core.db import connect_readonly, get_database, is_io_error, is_other_apps
 from ios_backup_core.timestamps import APPLE_EPOCH_OFFSET, apple_to_iso
 
 
@@ -43,7 +43,18 @@ UNREADABLE = (
     "The backup may be incomplete or damaged."
 )
 
+SOME_UNREADABLE = "Some calls could not be read. The backup may be incomplete or damaged."
+
 _SQLITE_HEADER = b"SQLite format 3\x00"
+
+
+def keeps_history_out(backup) -> bool:
+    """Whether the iPhone kept its call history and Safari's history out of this backup, as iOS 13 and
+    later do unless it's encrypted. iOS 27 can leave a file in their place that isn't a database."""
+    if getattr(backup, "encrypted", False):
+        return False
+    version = str((getattr(backup, "info", None) or {}).get("product_version") or "").split(".")[0]
+    return not version.isdigit() or int(version) >= 13
 
 
 def _log(message: str) -> None:
@@ -113,17 +124,17 @@ class CallExtractor:
     def _is_db_path(rel_path: str) -> bool:
         return rel_path.endswith((".storedata", ".db"))
 
-    def _db_listed(self, backup) -> bool:
-        """True if the manifest lists a call history database, readable or not."""
-        return any(
-            self._is_db_path(entry.get("path", ""))
-            for entry in backup.list_files(path_like="%CallHistory%")
-        )
-
     def _find_db_paths(self, backup) -> list:
         """Return all candidate call history DB paths by searching the manifest.
 
         Each comes with its -wal, so SQLite reads un-checkpointed records too.
+        """
+        return [local for _path, local in self._databases(backup) if local]
+
+    def _databases(self, backup) -> list:
+        """(path in the backup, local path or None) of each call history database the backup lists.
+
+        None for one that's listed and can't be had: its file isn't in the backup's folder, or can't be read.
         """
         candidates = []
         seen_hashes: set = set()
@@ -134,7 +145,7 @@ class CallExtractor:
             domain = entry.get("domain", "HomeDomain")
             file_hash = entry.get("hash", "")
 
-            if not self._is_db_path(rel_path):
+            if not self._is_db_path(rel_path) or is_other_apps(domain):
                 continue
 
             if file_hash in seen_hashes:
@@ -143,19 +154,18 @@ class CallExtractor:
             p = get_database(backup, rel_path, domain=domain)
             if p:
                 seen_hashes.add(file_hash)
-                candidates.append(p)
+            candidates.append((rel_path, p))
 
         return candidates
 
-    def _read_db(self, db_path: str, seen_ids: set, backup=None) -> list:
-        """Read all call records from a single DB, skipping IDs already seen.
+    def _read_db(self, db_path: str, backup=None) -> list:
+        """Read all call records from a single DB.
 
         Raises sqlite3.Error when the file can't be read as a database (an
         unencrypted iOS 27 backup can hold the file with content that isn't
         one), has no tables at all (an empty file), or its call table can't be
         read. A database with other tables but no call table holds no calls.
         """
-        rows_out = []
         conn = connect_readonly(db_path, backup)
         try:
             conn.row_factory = sqlite3.Row
@@ -204,17 +214,10 @@ class CallExtractor:
                 # No tables at all, as an empty file opens: never a call history store.
                 raise sqlite3.DatabaseError("no tables")
             else:
-                return rows_out
+                return []
         finally:
             conn.close()
-
-        for row in rows:
-            pk = row["Z_PK"]
-            if pk in seen_ids:
-                continue
-            seen_ids.add(pk)
-            rows_out.append(row)
-        return rows_out
+        return rows
 
     def _read_voicemails_as_calls(self, backup, contacts: dict) -> list:
         """Return each voicemail that isn't deleted as a synthetic call record.
@@ -283,27 +286,50 @@ class CallExtractor:
         backup, ``"requires_encryption"`` too: an unencrypted iOS 27 backup
         can list the file and hold content that isn't a database, and an
         encrypted backup is the way to the calls either way. In an encrypted
-        backup it is an ``error`` in plain words (never SQLite's own message),
-        with no ``empty_reason``.
+        backup, or one from before iOS 13, it is an ``error`` in plain words
+        (never SQLite's own message), with no ``empty_reason``. When there are
+        calls all the same, as those known from their voicemails, ``incomplete``
+        says so beside them.
         """
-        db_paths = self._find_db_paths(backup)
+        databases = self._databases(backup)
         encrypted = bool(getattr(backup, "encrypted", False))
+        kept_out = keeps_history_out(backup)
 
-        all_rows = []
+        all_rows = []  # (the call's id, its row)
         seen_ids: set = set()
-        unreadable = False
-        for db_path in db_paths:
+        seen_calls: set = set()
+        unreadable = history_lost = False
+        for n, (rel_path, db_path) in enumerate(databases, start=1):
             try:
-                all_rows.extend(self._read_db(db_path, seen_ids, backup))
+                if not db_path:
+                    raise sqlite3.DatabaseError("listed in the backup, but its file can't be had")
+                rows = self._read_db(db_path, backup)
             except Exception as e:
+                if is_io_error(e):
+                    raise  # the drive's trouble, which can pass: the caller has words for it
                 unreadable = True
-                _log(f"could not read call history ({_describe_file(db_path)}, "
+                # CallHistoryTemp.storedata holds only calls from before the iPhone is first unlocked
+                history_lost = history_lost or "temp" not in rel_path.lower()
+                _log(f"could not read call history ({_describe_file(db_path) if db_path else 'not in the folder'}, "
                      f"{'encrypted' if encrypted else 'unencrypted'} backup): {type(e).__name__}: {e}")
+                continue
+            # A call can be in two databases (a copy, or moved from the temporary one into the main
+            # one): the same caller at the same moment. Each database numbers its rows from 1, so
+            # the same number in two of them says nothing.
+            here = {(row["date"], _clean_text(row["address"])) for row in rows if row["date"]}
+            for row in rows:
+                if (row["date"], _clean_text(row["address"])) in seen_calls:
+                    continue
+                pk = row["Z_PK"]
+                call_id = pk if pk not in seen_ids else f"db{n}_{pk}"
+                seen_ids.add(call_id)
+                all_rows.append((call_id, row))
+            seen_calls |= here
 
         call_records = []
         call_fingerprints: set = set()
 
-        for row in all_rows:
+        for call_id, row in all_rows:
             address = _clean_text(row["address"])
             name = _clean_text(row["name"])
             contact_name = resolve_contact(address, contacts) or name or address or "Unknown"
@@ -354,7 +380,7 @@ class CallExtractor:
 
             call_records.append({
                 "_unix_ts": unix_ts,
-                "call_id": row["Z_PK"],
+                "call_id": call_id,
                 "address": address,
                 "contact_name": contact_name,
                 "date": apple_to_iso(apple_ts),
@@ -364,27 +390,23 @@ class CallExtractor:
                 "app": app_name,
             })
 
-        def _merge(extra_records):
-            for rec in extra_records:
-                clean_num = clean_phone_number(rec["address"])
-                key = (clean_num or rec["address"].lower(), int(rec["_unix_ts"]) // 60)
-                if key not in call_fingerprints:
-                    call_fingerprints.add(key)
-                    call_records.append(rec)
-
-        _merge(self._read_voicemails_as_calls(backup, contacts))
+        # A voicemail whose call is listed (the same caller in the same minute) adds nothing. Two
+        # voicemails are two calls, though, however close together.
+        for rec in self._read_voicemails_as_calls(backup, contacts):
+            clean_num = clean_phone_number(rec["address"])
+            if (clean_num or rec["address"].lower(), int(rec["_unix_ts"]) // 60) not in call_fingerprints:
+                call_records.append(rec)
 
         if not call_records:
             empty = {"calls": [], "total": 0, "offset": offset, "limit": limit}
             # Listed but not readable: content that isn't a database, or a file
             # the backup's folder doesn't have.
-            listed_unreadable = unreadable or (not db_paths and self._db_listed(backup))
-            if not encrypted and (listed_unreadable or not db_paths):
+            if (kept_out and unreadable) or (not encrypted and not databases):
                 empty["empty_reason"] = "requires_encryption"
                 empty["error"] = REQUIRES_ENCRYPTION
-            elif listed_unreadable:
+            elif unreadable:
                 empty["error"] = UNREADABLE
-            elif db_paths:
+            elif databases:
                 empty["empty_reason"] = "no_records"
             else:
                 empty["empty_reason"] = "not_in_backup"
@@ -400,4 +422,5 @@ class CallExtractor:
             "total": total,
             "offset": offset,
             "limit": limit,
+            **({"incomplete": SOME_UNREADABLE} if history_lost and not kept_out else {}),
         }

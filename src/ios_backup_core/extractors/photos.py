@@ -189,6 +189,11 @@ def smart_album_where(columns: set, album_id: Optional[str]) -> Optional[str]:
     return None
 
 
+def favorite_condition(columns: set) -> str:
+    """The condition on the asset table as ``a`` for a favorite: none is in a library that records none."""
+    return "a.ZFAVORITE = 1" if "ZFAVORITE" in columns else "0 = 1"
+
+
 # ZDETECTEDFACE / ZPERSON.ZDETECTIONTYPE: 1 is a person's face. 3 and 4 are pets, which
 # Photos groups too from iOS 17 (dogs and cats); they're left out for now. iOS 13 and 14
 # have no such column, and every face there is a person's.
@@ -398,7 +403,8 @@ class PhotoExtractor:
             "duration": float(duration) if duration is not None else 0.0,
             "favorite": bool(_column(row, "ZFAVORITE")),
             "hidden": bool(_column(row, "ZHIDDEN")),
-            "has_adjustments": bool(_column(row, "ZHASADJUSTMENTS")),
+            # iOS 26 has ZADJUSTMENTSSTATE in its place (17.3 didn't): 2 the user's edit, 3 the camera's own
+            "has_adjustments": bool(_column(row, "ZHASADJUSTMENTS", "ZADJUSTMENTSSTATE")),
             "burst_uuid": uuid_text(_column(row, "ZAVALANCHEUUID", "ZBURSTUUID")),
             "latitude": latitude,
             "longitude": longitude,
@@ -661,6 +667,7 @@ class PhotoExtractor:
         album_id: Optional[str] = None,
         person_ids: Optional[list] = None,
         person_match: str = "any",
+        favorites: bool = False,
     ) -> dict:
         """List photo assets with rich metadata (no binary data).
 
@@ -668,6 +675,7 @@ class PhotoExtractor:
         hidden ones; None lists All Photos, which leaves hidden photos out.
         ``person_ids`` (ids from list_people) keeps the photos with any of those people
         on, or with all of them when ``person_match`` is "all"; it narrows the album.
+        So does ``favorites``, to the favorites in it.
         Returns metadata dicts; callers use backup.get_file() to read pixels.
         """
         conn = self._open_photos_db(backup)
@@ -712,6 +720,8 @@ class PhotoExtractor:
                 people_where, people_params = self._people_condition(conn, list(person_ids), person_match)
                 base_query += f" AND {people_where}"
                 params += people_params
+            if favorites:
+                base_query += f" AND {favorite_condition(columns)}"
 
             base_query += " ORDER BY a.ZDATECREATED DESC"
 

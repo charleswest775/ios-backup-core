@@ -11,9 +11,10 @@ Changes:
 import gzip
 import plistlib
 import sqlite3
+import sys
 from html.parser import HTMLParser
 
-from ios_backup_core.db import connect_readonly, get_database
+from ios_backup_core.db import connect_readonly, get_database, is_io_error, is_listed, is_other_apps, is_other_layout
 from ios_backup_core.protobuf import (
     WIRE_LEN,
     ProtobufError,
@@ -25,6 +26,9 @@ from ios_backup_core.protobuf import (
     sub_message,
 )
 from ios_backup_core.timestamps import apple_to_iso
+
+UNREADABLE = "Notes are in this backup but could not be read. The backup may be incomplete or damaged."
+SOME_UNREADABLE = "Some notes could not be read. The backup may be incomplete or damaged."
 
 # Core Data numbers attribute columns per entity, and the numbering moves between
 # releases: iOS 15 keeps a note's creation date in ZCREATIONDATE3, while older
@@ -49,6 +53,11 @@ _CURRENT_USER_RECORD = "__defaultOwner__"  # CKCurrentUserDefaultName
 # ordinary folder, 3 a smart folder), and a note in it can also have
 # ZMARKEDFORDELETION set. Either one makes the note deleted.
 _TRASH_FOLDER_TYPE = 1
+
+# The folder every account begins with, for notes put in no other. It can't be renamed
+# or removed, its ZIDENTIFIER begins like this ("DefaultFolder-CloudKit",
+# "DefaultFolder-LocalAccount"), and its name follows the iPhone's language.
+_STANDARD_FOLDER = "DefaultFolder"
 
 
 def share_participants(blob, own_record_names=frozenset()) -> list:
@@ -276,31 +285,50 @@ class NoteExtractor:
         Each note also has ``is_locked``: True for one locked in Notes with a
         password or the passcode. Its title is listed, but its text is encrypted,
         so its body is empty.
+        ``folder`` is the name of the folder a note is in, or None: for the standard
+        "Notes" folder, which says nothing about a note, for one in Recently Deleted,
+        and where the iPhone kept none (notes.sqlite).
+
+        Notes that are in the backup but can't be read are an ``error``. When one of the two
+        files can be read and the other can't, ``incomplete`` says so beside the notes.
         """
-        notes = self._notestore_notes(backup)
-        legacy = []
-        db_path = get_database(backup, self.NOTES_DB_PATH, domain="HomeDomain")
-        if db_path:
-            legacy = self._parse_legacy_notes(db_path, backup)
+        lost = []  # the files that couldn't be read
+
+        def read(parse, path: str, domain: str) -> list:
+            try:
+                db_path = get_database(backup, path, domain=domain)
+                if db_path:
+                    return parse(db_path, backup)
+                if is_listed(backup, path, domain):
+                    lost.append(path)
+            except Exception as e:
+                if is_io_error(e):
+                    raise  # the drive's trouble, which can pass: the caller has words for it
+                if not is_other_layout(e):
+                    print(f"[notes] could not read {path}: {e}", file=sys.stderr, flush=True)
+                    lost.append(path)
+            return []
+
+        notes = self._notestore_notes(backup, read)
+        legacy = read(self._parse_legacy_notes, self.NOTES_DB_PATH, "HomeDomain")
         if notes and legacy:
             for note in legacy:
                 note["note_id"] = f"legacy_{note['note_id']}"
         notes = notes + legacy
         notes.sort(key=lambda n: n["modified"] or "", reverse=True)
+        if lost:
+            return {"notes": notes, "incomplete": SOME_UNREADABLE} if notes else {"notes": [], "error": UNREADABLE}
         return {"notes": notes}
 
-    def _notestore_notes(self, backup) -> list:
+    def _notestore_notes(self, backup, read) -> list:
         """The notes in NoteStore.sqlite (iOS 9 and later), or [] when it has none."""
-        for f in backup.list_files(path_like="%NoteStore.sqlite"):
-            extracted = get_database(backup, f["path"], domain=f["domain"])
-            if extracted:
-                notes = self._parse_notestore(extracted, backup)
-                if notes:
-                    return notes
+        listed = [(f["path"], f["domain"]) for f in backup.list_files(path_like="%NoteStore.sqlite")
+                  if not is_other_apps(f["domain"])]
         # When the file list can't be searched, try where iOS 11 and later keep it
-        notestore_path = get_database(backup, "NoteStore.sqlite", domain="AppDomainGroup-group.com.apple.notes")
-        if notestore_path:
-            return self._parse_notestore(notestore_path, backup)
+        for path, domain in listed or [("NoteStore.sqlite", "AppDomainGroup-group.com.apple.notes")]:
+            notes = read(self._parse_notestore, path, domain)
+            if notes:
+                return notes
         return []
 
     def _parse_legacy_notes(self, db_path: str, backup=None) -> list:
@@ -309,8 +337,8 @@ class NoteExtractor:
         if notes:
             return notes
         notes = []
+        conn = connect_readonly(db_path, backup)
         try:
-            conn = connect_readonly(db_path, backup)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA cache_size = -10000")
             conn.execute("PRAGMA temp_store = MEMORY")
@@ -344,11 +372,10 @@ class NoteExtractor:
                     "shared_with": [],
                     "is_deleted": False,
                     "is_locked": False,
+                    "folder": None,
                 })
-
+        finally:
             conn.close()
-        except Exception:
-            pass
 
         return notes
 
@@ -359,9 +386,8 @@ class NoteExtractor:
         notes in accounts that weren't upgraded.
         """
         notes = []
-        conn = None
+        conn = connect_readonly(db_path, backup)
         try:
-            conn = connect_readonly(db_path, backup)
             conn.row_factory = sqlite3.Row
             columns = {r[1] for r in conn.execute("PRAGMA table_info(ZNOTE)")}
             if not columns:
@@ -388,19 +414,17 @@ class NoteExtractor:
                     "shared_with": [],
                     "is_deleted": False,
                     "is_locked": False,
+                    "folder": None,
                 })
-        except sqlite3.Error:
-            pass
         finally:
-            if conn is not None:
-                conn.close()
+            conn.close()
         return notes
 
     def _parse_notestore(self, db_path: str, backup=None) -> list:
-        """Parse the newer NoteStore.sqlite format (iOS 11+)."""
+        """Parse the newer NoteStore.sqlite format (iOS 11+). Raises sqlite3.Error when it can't be read."""
         notes = []
+        conn = connect_readonly(db_path, backup)
         try:
-            conn = connect_readonly(db_path, backup)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA cache_size = -10000")
             conn.execute("PRAGMA temp_store = MEMORY")
@@ -419,6 +443,8 @@ class NoteExtractor:
             if "ZMARKEDFORDELETION" in columns:
                 deleted_if.append("n.ZMARKEDFORDELETION = 1")
             deleted = f"COALESCE({' OR '.join(deleted_if)}, 0)" if deleted_if else "0"
+            folder = "f.ZTITLE2" if folder_join and "ZTITLE2" in columns else "NULL"
+            folder_id = "f.ZIDENTIFIER" if folder_join and "ZIDENTIFIER" in columns else "NULL"
             # A note locked in Notes (iOS 9.3+) keeps its title, but its text is encrypted with
             # the note's password (or, since iOS 16, the iPhone's passcode), so a backup can't show it
             locked = "COALESCE(n.ZISPASSWORDPROTECTED, 0)" if "ZISPASSWORDPROTECTED" in columns else "0"
@@ -447,6 +473,8 @@ class NoteExtractor:
                     {note_share} AS note_share,
                     {folder_share} AS folder_share,
                     {deleted} AS deleted,
+                    {folder} AS folder,
+                    {folder_id} AS folder_id,
                     {locked} AS locked
                 FROM ZICCLOUDSYNCINGOBJECT n
                 LEFT JOIN ZICNOTEDATA nd ON nd.ZNOTE = n.Z_PK
@@ -478,6 +506,9 @@ class NoteExtractor:
                     if person not in shared_with:
                         shared_with.append(person)
 
+                folder_name = str(row["folder"] or "").strip()
+                standard = folder_name == "Notes" or str(row["folder_id"] or "").startswith(_STANDARD_FOLDER)
+
                 notes.append({
                     "note_id": row["Z_PK"],
                     "title": row["title"] or "Untitled",
@@ -489,10 +520,9 @@ class NoteExtractor:
                     "shared_with": shared_with,
                     "is_deleted": bool(row["deleted"]),
                     "is_locked": is_locked,
+                    "folder": None if standard or row["deleted"] else folder_name or None,
                 })
-
+        finally:
             conn.close()
-        except Exception:
-            pass
 
         return notes

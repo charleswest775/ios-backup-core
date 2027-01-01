@@ -103,6 +103,7 @@ _NOT_OPENED = (
     "Voicemail is in this backup but couldn't be opened. If the backup is on an "
     "external or network drive, check that it's still connected, then try again."
 )
+_SOME_NOT_READ = "Some voicemails could not be read. The backup may be incomplete or damaged."
 
 
 class VoicemailExtractor:
@@ -143,7 +144,8 @@ class VoicemailExtractor:
         - ``"no_records"``: voicemail.db exists but holds none to list.
 
         A voicemail.db that is listed in the backup but can't be read is an
-        ``error``, with no ``empty_reason``.
+        ``error``, with no ``empty_reason``. With voicemails from another store,
+        ``incomplete`` says so beside them.
         """
         result = self.voicemail_rows(backup)
         if "error" in result:
@@ -184,13 +186,15 @@ class VoicemailExtractor:
             return {"voicemails": [], "empty_reason": "no_records"}
         if not voicemails:  # only deleted ones, not asked for
             return {"voicemails": [], "empty_reason": "no_records", "counts": counts}
-        return {"voicemails": voicemails, "counts": counts}
+        return {"voicemails": voicemails, "counts": counts,
+                **({"incomplete": result["incomplete"]} if "incomplete" in result else {})}
 
     def voicemail_rows(self, backup) -> dict:
         """Every voicemail in every store, matched across stores, newest first.
 
         Returns ``{"rows": [...]}``, ``{"rows": [], "empty_reason": "not_in_backup"}``
-        or ``{"rows": [], "error": ...}``. Each row has ``id``, ``sender``,
+        or ``{"rows": [], "error": ...}``, and ``incomplete`` beside the rows when one of
+        several stores couldn't be read. Each row has ``id``, ``sender``,
         ``date`` (Unix seconds), ``duration``, ``flags``, ``folder``,
         ``is_spam``, ``is_deleted``,
         ``transcript_file`` (the path of its ``.transcript`` in the backup, or
@@ -200,36 +204,28 @@ class VoicemailExtractor:
         ``read_transcript`` reads one. For readers that count or list
         voicemails, so they agree with the Voicemail list.
         """
-        stores = []
-        main = get_database(backup, self.VOICEMAIL_DB_PATH, domain="HomeDomain")
-        if main:
-            stores.append(("", main, self.VOICEMAIL_DB_PATH))
-        elif _listed(backup, self.VOICEMAIL_DB_PATH):
-            return {"rows": [], "error": _LISTED_NOT_READ}
-        for name, rel in _account_stores(backup):
-            path = get_database(backup, rel, domain="HomeDomain")
-            if path:
-                stores.append((name, path, rel))
-        if not stores:
-            return {"rows": [], "empty_reason": "not_in_backup"}
-
         read, error = [], None
-        for name, path, rel in stores:
+        for name, rel in [("", self.VOICEMAIL_DB_PATH), *_account_stores(backup)]:
+            path = get_database(backup, rel, domain="HomeDomain")
+            if not path:
+                if name or _listed(backup, rel):
+                    error = error or _LISTED_NOT_READ
+                continue
             rows, failure = self._read_with_retries(backup, path, rel)
             if rows is None:
-                if not name:
-                    return {"rows": [], "error": f"{_NOT_OPENED} ({failure})"}
-                error = error or failure  # the main store still lists
+                error = error or f"{_NOT_OPENED} ({failure})"
                 continue
             read.append((name, rows))
+        if not any(rows for _name, rows in read) and error:
+            return {"rows": [], "error": error}
         if not read:
-            return {"rows": [], "error": f"{_NOT_OPENED} ({error})"}
+            return {"rows": [], "empty_reason": "not_in_backup"}
 
         audio = _audio_files(backup)
         transcripts = _transcript_files(backup)
         rows = [_pick(copies, audio, transcripts) for copies in _match_across_stores(read)]
         rows.sort(key=lambda r: r["date"] or 0, reverse=True)
-        return {"rows": rows}
+        return {"rows": rows, **({"incomplete": _SOME_NOT_READ} if error else {})}
 
     def recordings_without_a_row(self, backup) -> list:
         """The recordings in the backup that no voicemail row goes with, as rows like ``voicemail_rows`` gives.

@@ -103,6 +103,14 @@ def test_hidden_lists_hidden_photos_that_arent_deleted(tmp_path):
     assert sorted(_uuids(backup, HIDDEN)) == ["A-2", "A-3"]
 
 
+def test_favorites_narrows_any_listing(tmp_path):
+    # Hearted photos in one album: the album and Favorites stay on together.
+    backup = _library(tmp_path, [(10, USER, "Dad", None, None, 0)], ASSETS, members=[(10, 1), (10, 5)])
+    for album_id, favorites in ((None, ["A-1"]), ("10", ["A-1"]), (HIDDEN, ["A-3"]), (FAVORITES, ["A-1"])):
+        page = PhotoExtractor().list_photos(backup, album_id=album_id, favorites=True)
+        assert ([p["uuid"] for p in page["photos"]], page["total"]) == (favorites, len(favorites)), album_id
+
+
 def test_all_photos_leaves_out_hidden_photos(tmp_path):
     # As on the iPhone: hidden photos are only under Hidden.
     backup = _library(tmp_path, [], ASSETS)
@@ -138,6 +146,7 @@ def test_no_favorites_or_hidden_without_their_columns(tmp_path):
     )
     conn.close()
     assert [a["id"] for a in _albums(backup)] == ["__all__"]
+    assert PhotoExtractor().list_photos(backup, favorites=True)["photos"] == []
     assert _uuids(backup, FAVORITES) == [] and _uuids(backup, HIDDEN) == []
     assert _uuids(backup, None) == ["A-1"]
 
